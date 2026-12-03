@@ -87,6 +87,9 @@ pub enum ErrorKind {
     /// The token is missing, rejected, or expired beyond refresh: only a new
     /// sign-in can help.
     AuthExpired,
+    /// Spotify understood the request and refuses it for this app or
+    /// account. Signing in again does not help.
+    Forbidden,
     /// Network trouble or a Spotify-side failure, worth retrying later.
     Transient,
     /// Everything else: bad request, parse failure, programmer error.
@@ -104,6 +107,19 @@ impl std::fmt::Display for NotAuthorized {
 }
 
 impl std::error::Error for NotAuthorized {}
+
+/// Spotify serves a playlist's tracks only to its owner and collaborators,
+/// and answers 403 for everyone else's.
+#[derive(Debug)]
+pub struct PlaylistNotAccessible;
+
+impl std::fmt::Display for PlaylistNotAccessible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Spotify only lets this app open playlists you own or collaborate on")
+    }
+}
+
+impl std::error::Error for PlaylistNotAccessible {}
 
 /// A request was refused locally because the rate-limit gate is open: an
 /// earlier request got a 429 and its cooldown has not passed yet.
@@ -240,11 +256,19 @@ fn classify_client_error(error: &rspotify::ClientError) -> ErrorKind {
                         .map(Duration::from_secs),
                 },
                 401 => ErrorKind::AuthExpired,
+                403 => ErrorKind::Forbidden,
                 500..=599 => ErrorKind::Transient,
                 _ => ErrorKind::Other,
             },
         },
         _ => ErrorKind::Other,
+    }
+}
+
+fn playlist_tracks_error(error: anyhow::Error) -> anyhow::Error {
+    match classify_error(&error) {
+        ErrorKind::Forbidden => PlaylistNotAccessible.into(),
+        _ => error,
     }
 }
 
@@ -521,6 +545,7 @@ impl Spotify {
                 .await
         })
         .await
+        .map_err(playlist_tracks_error)
     }
 
     pub async fn artist(&self, source_id: &str) -> Result<(Artist, Vec<Track>, Vec<Album>)> {
@@ -908,8 +933,9 @@ impl TokenVault {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientIdSource, Duration, ErrorKind, NotAuthorized, RateLimitGate, anyhow, artwork_url,
-        classify_error, resolve_configuration, valid_client_id,
+        ClientIdSource, Duration, ErrorKind, NotAuthorized, PlaylistNotAccessible, RateLimitGate,
+        anyhow, artwork_url, classify_error, playlist_tracks_error, resolve_configuration,
+        valid_client_id,
     };
     use rspotify::model::Image;
 
@@ -978,6 +1004,25 @@ mod tests {
     fn everything_else_classifies_as_other() {
         assert_eq!(classify_error(&anyhow!("boom")), ErrorKind::Other);
         assert_eq!(classify_error(&status_error(404, None)), ErrorKind::Other);
+    }
+
+    #[test]
+    fn forbidden_playlist_explains_the_ownership_rule() {
+        let error = playlist_tracks_error(status_error(403, None));
+
+        assert!(error.downcast_ref::<PlaylistNotAccessible>().is_some());
+        assert_eq!(
+            format!("{error:#}"),
+            "Spotify only lets this app open playlists you own or collaborate on"
+        );
+    }
+
+    #[test]
+    fn other_playlist_failures_keep_their_error() {
+        let error = playlist_tracks_error(status_error(404, None));
+
+        assert!(error.downcast_ref::<PlaylistNotAccessible>().is_none());
+        assert_eq!(classify_error(&error), ErrorKind::Other);
     }
 
     #[test]
