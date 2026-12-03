@@ -2372,16 +2372,24 @@ fn spawn_library_load(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let profile_load = async {
-            let Ok(Ok(profile)) =
-                tokio::time::timeout(Duration::from_secs(30), spotify.profile()).await
-            else {
+            let profile = run_with_timeout(30, "Spotify profile request", spotify.profile()).await;
+            if current_generation.load(Ordering::Acquire) != generation {
                 return;
-            };
-            if current_generation.load(Ordering::Acquire) == generation {
-                let _ = events.send(BackendEvent::ProfileLoaded {
-                    generation,
-                    profile,
-                });
+            }
+            match profile {
+                Ok(profile) => {
+                    let _ = events.send(BackendEvent::ProfileLoaded {
+                        generation,
+                        profile,
+                    });
+                }
+                Err(error) => {
+                    log::warn!("profile: load failed: {error:#}");
+                    send_error(
+                        &events,
+                        format!("Unable to load your Spotify profile: {error:#}"),
+                    );
+                }
             }
         };
         let library_load = async {
@@ -2719,8 +2727,9 @@ async fn send_local_state(store: &BlockingStore, events: &UnboundedSender<Backen
 #[cfg(test)]
 mod tests {
     use super::{
-        BackendCommand, BackendEvent, BlockingStore, PlaybackConnection, build_radio_context,
-        favorite_needs_catalog_refresh, send_command,
+        Arc, AtomicU64, BackendCommand, BackendEvent, BlockingStore, PlaybackConnection,
+        SharedFingerprint, Spotify, build_radio_context, favorite_needs_catalog_refresh,
+        send_command, spawn_library_load,
     };
     use crate::model::{AlbumRef, ArtistRef, Provider, Track};
     use crate::storage::Store;
@@ -2789,6 +2798,37 @@ mod tests {
             control_receiver.try_recv(),
             Ok(BackendCommand::Logout { generation: 1 })
         ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_profile_load_is_reported() {
+        let spotify = Spotify::from_client_id("0123456789abcdef0123456789abcdef", false)
+            .await
+            .unwrap();
+        let store = BlockingStore::from_store(Store::in_memory().unwrap());
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+
+        spawn_library_load(
+            spotify,
+            store,
+            0,
+            Arc::new(AtomicU64::new(0)),
+            events,
+            SharedFingerprint::default(),
+        )
+        .await
+        .unwrap();
+
+        let mut errors = Vec::new();
+        while let Ok(event) = received.try_recv() {
+            if let BackendEvent::Error(error) = event {
+                errors.push(error);
+            }
+        }
+        assert_eq!(
+            errors,
+            ["Unable to load your Spotify profile: Spotify is not authorized"]
+        );
     }
 
     #[tokio::test]
