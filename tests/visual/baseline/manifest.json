@@ -3,13 +3,13 @@
     "cadence": "0.7.2",
     "gpui-kit": "0.7.0",
     "gpui-pre": "0.3.7",
-    "revision": "a3e39818cddada4671e742be56af33db40f7afcf",
+    "revision": "c24c368a9560b50aa2fa28fe27fce78edb7eea75",
     "lockfile_sha256": "a97e77d4d0f0968151e2743cb33d69433000c1223fd48a1cc0eece8a56501efa"
   },
   "platform": {
     "os": "macOS",
-    "version": "15.7.9",
-    "build": "24G830",
+    "version": "15.8.2",
+    "build": "24H232",
     "architecture": "arm64",
     "renderer": "Metal"
   },
@@ -38,7 +38,7 @@
   },
   "reduced_motion": true,
   "window_active": true,
-  "capture_run": "https://github.com/infomiho/cadence/actions/runs/36423348275",
+  "capture_run": "https://github.com/infomiho/cadence/actions/runs/47084376561",
   "matching_run": "https://github.com/infomiho/cadence/actions/runs/36422087268",
   "rust": "1.97.1",
   "keyboard_focus_details": {
