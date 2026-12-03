@@ -1137,3 +1137,156 @@ fn escape_cancels_the_sign_in_app_change_wherever_keyboard_focus_is() {
         fixture.no_commands();
     }
 }
+
+const PLAYBACK_SIGN_IN_CONTROLS: [&str; 3] = [
+    "playback-sign-in",
+    "playback-sign-in-retry",
+    "playback-sign-in-logout",
+];
+
+impl Fixture {
+    fn needing_playback_sign_in() -> Self {
+        let mut fixture = Self::new(false);
+        fixture.player_event(BackendEvent::PlaybackSignInRequired);
+        fixture
+    }
+
+    fn shows(&mut self, id: &'static str) -> bool {
+        self.update(move |window, _| window.try_find(id).is_some())
+    }
+
+    fn focused_playback_sign_in_control(&mut self) -> Option<&'static str> {
+        self.update(|window, _| {
+            PLAYBACK_SIGN_IN_CONTROLS.into_iter().find(|id| {
+                window
+                    .try_find(*id)
+                    .is_some_and(|control| control.focused() == Some(true))
+            })
+        })
+    }
+
+    fn requested_playback_sign_in(&mut self) {
+        assert!(matches!(
+            self.backend.commands.try_recv().expect("sign-in request"),
+            BackendCommand::SignInToPlayback
+        ));
+        self.no_commands();
+    }
+}
+
+#[test]
+fn playback_sign_in_covers_the_workspace_with_the_log_in_button_focused() {
+    let mut fixture = Fixture::needing_playback_sign_in();
+
+    assert!(fixture.shows("playback-sign-in-dialog"));
+    assert_eq!(
+        fixture.focused_playback_sign_in_control(),
+        Some("playback-sign-in")
+    );
+    fixture.update(|_, cx| assert!(services::AppServices::session(cx).read(cx).is_ready()));
+    fixture.no_commands();
+}
+
+#[test]
+fn logging_in_to_playback_waits_for_the_browser_and_can_be_retried() {
+    let mut fixture = Fixture::needing_playback_sign_in();
+
+    fixture.update(|window, cx| window.click("playback-sign-in", cx));
+
+    fixture.requested_playback_sign_in();
+    assert!(fixture.shows("playback-sign-in-waiting"));
+    assert!(!fixture.shows("playback-sign-in"));
+    assert!(!fixture.shows("playback-sign-in-error"));
+    assert_eq!(
+        fixture.focused_playback_sign_in_control(),
+        Some("playback-sign-in-retry")
+    );
+    fixture.update(|_, cx| {
+        assert_eq!(services::AppServices::session(cx).read(cx).generation(), 0);
+    });
+
+    fixture.update(|window, cx| window.click("playback-sign-in-retry", cx));
+
+    fixture.requested_playback_sign_in();
+    assert!(fixture.shows("playback-sign-in-waiting"));
+}
+
+#[test]
+fn a_failed_playback_sign_in_offers_the_log_in_button_again() {
+    let mut fixture = Fixture::needing_playback_sign_in();
+    fixture.update(|window, cx| window.click("playback-sign-in", cx));
+    fixture.requested_playback_sign_in();
+
+    fixture.player_event(BackendEvent::PlaybackFailed("no network".to_owned()));
+
+    assert!(fixture.shows("playback-sign-in"));
+    assert!(fixture.shows("playback-sign-in-error"));
+    assert!(!fixture.shows("playback-sign-in-waiting"));
+    assert_eq!(
+        fixture.focused_playback_sign_in_control(),
+        Some("playback-sign-in")
+    );
+}
+
+#[test]
+fn playback_sign_in_closes_once_playback_is_ready() {
+    let mut fixture = Fixture::needing_playback_sign_in();
+    fixture.update(|window, cx| window.click("playback-sign-in", cx));
+    fixture.requested_playback_sign_in();
+
+    fixture.player_event(BackendEvent::PlaybackReady);
+
+    assert!(!fixture.shows("playback-sign-in-dialog"));
+}
+
+#[test]
+fn escape_and_tab_stay_inside_the_playback_sign_in() {
+    let mut fixture = Fixture::needing_playback_sign_in();
+
+    fixture.press("escape");
+    assert!(fixture.shows("playback-sign-in-dialog"));
+
+    let mut visited = Vec::new();
+    for _ in 0..4 {
+        fixture.press("tab");
+        visited.push(fixture.focused_playback_sign_in_control());
+    }
+    assert_eq!(
+        visited,
+        [
+            Some("playback-sign-in-logout"),
+            Some("playback-sign-in"),
+            Some("playback-sign-in-logout"),
+            Some("playback-sign-in"),
+        ]
+    );
+
+    fixture.update(|window, cx| window.click("playback-sign-in", cx));
+    fixture.requested_playback_sign_in();
+    fixture.press("escape");
+    fixture.press("tab");
+    assert_eq!(
+        fixture.focused_playback_sign_in_control(),
+        Some("playback-sign-in-logout")
+    );
+    fixture.press("tab");
+    assert_eq!(
+        fixture.focused_playback_sign_in_control(),
+        Some("playback-sign-in-retry")
+    );
+    assert!(fixture.shows("playback-sign-in-dialog"));
+    fixture.no_commands();
+}
+
+#[test]
+fn logging_out_is_reachable_from_the_playback_sign_in() {
+    let mut fixture = Fixture::needing_playback_sign_in();
+
+    fixture.update(|window, cx| window.click("playback-sign-in-logout", cx));
+
+    assert!(matches!(
+        fixture.backend.commands.try_recv().expect("logout request"),
+        BackendCommand::Logout { .. }
+    ));
+    assert!(!fixture.shows("playback-sign-in-dialog"));
+}

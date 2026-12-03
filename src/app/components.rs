@@ -106,6 +106,21 @@ pub(super) fn flush_button(palette: CadencePalette, id: impl Into<ElementId>) ->
         .mx(-tokens::FOCUS_RING_CLEARANCE)
 }
 
+/// A quiet action that reads as text beside a dialog's one shaped button.
+pub(super) fn text_button(
+    palette: CadencePalette,
+    id: impl Into<ElementId>,
+    label: &'static str,
+) -> Stateful<Div> {
+    flush_button(palette, id)
+        .h_10()
+        .rounded(tokens::CONTROL_RADIUS)
+        .text_size(tokens::BODY_TEXT)
+        .text_color(rgb(palette.text_muted))
+        .hover(|style| style.text_color(rgb(palette.text_primary)))
+        .child(label)
+}
+
 /// Rings a component that draws no focus state of its own while the keyboard
 /// focus is inside it. The wrapper tracks `focus_handle` only to observe that
 /// focus, so it must not be a Tab stop itself.

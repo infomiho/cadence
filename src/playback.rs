@@ -4,7 +4,6 @@ use anyhow::{Context as _, Result, anyhow};
 use keyring::Entry;
 use librespot::{
     core::{SpotifyUri, authentication::Credentials, config::SessionConfig, session::Session},
-    oauth::OAuthClientBuilder,
     playback::{
         config::{AudioFormat, PlayerConfig, VolumeCtrl},
         mixer::{self, Mixer, MixerConfig},
@@ -13,8 +12,9 @@ use librespot::{
 };
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, CsrfToken, EndpointNotSet, EndpointSet,
-    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse, TokenUrl,
-    basic::BasicClient,
+    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken, RequestTokenError, Scope,
+    TokenResponse, TokenUrl,
+    basic::{BasicClient, BasicRequestTokenError},
 };
 use tokio::net::TcpListener;
 
@@ -29,6 +29,7 @@ const PLAYBACK_REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
 const KEYCHAIN_SERVICE: &str = "dev.twoducks.cadence";
 const KEYCHAIN_ACCOUNT: &str = "playback-refresh-token";
 const LOGGED_OUT_CREDENTIAL: &str = "cadence-logged-out";
+const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 type PlaybackOAuthClient =
     BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
@@ -38,6 +39,54 @@ pub(crate) struct PlaybackAuthorization {
     csrf_token: CsrfToken,
     pkce_verifier: PkceCodeVerifier,
     listener: TcpListener,
+    after_library: bool,
+}
+
+/// The saved playback credentials cannot start a session, so only a browser
+/// sign-in can.
+#[derive(Debug)]
+pub(crate) struct PlaybackSignInRequired;
+
+impl std::fmt::Display for PlaybackSignInRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Playback needs you to log in again")
+    }
+}
+
+impl std::error::Error for PlaybackSignInRequired {}
+
+/// Only Spotify's own refusal means the saved credentials are dead. A
+/// request that never got an answer may work on the next attempt.
+fn refresh_error<RequestError>(error: BasicRequestTokenError<RequestError>) -> anyhow::Error
+where
+    RequestError: std::error::Error + Send + Sync + 'static,
+{
+    match error {
+        RequestTokenError::ServerResponse(response) => {
+            log::warn!("playback: Spotify rejected the saved credentials: {response}");
+            PlaybackSignInRequired.into()
+        }
+        error => anyhow!("could not refresh Spotify playback credentials: {error}"),
+    }
+}
+
+async fn refresh_playback_token(refresh_token: String) -> Result<PlaybackOAuthToken> {
+    let http_client = oauth2_reqwest::ClientBuilder::new()
+        .redirect(oauth2_reqwest::redirect::Policy::none())
+        .timeout(TOKEN_REQUEST_TIMEOUT)
+        .build()?;
+    let response = playback_oauth_client()?
+        .exchange_refresh_token(&RefreshToken::new(refresh_token.clone()))
+        .request_async(&http_client)
+        .await
+        .map_err(refresh_error)?;
+    log::info!("playback: access token refreshed");
+    Ok(PlaybackOAuthToken {
+        access_token: response.access_token().secret().to_owned(),
+        refresh_token: response
+            .refresh_token()
+            .map_or(refresh_token, |token| token.secret().to_owned()),
+    })
 }
 
 impl PlaybackAuthorization {
@@ -74,7 +123,12 @@ impl PlaybackAuthorization {
             .request_async(&http_client)
             .await
             .map_err(|error| anyhow!("could not exchange Spotify playback code: {error}"))?;
-        let body = success_page(OAuthStep::Playback, None);
+        let body = success_page(
+            OAuthStep::Playback {
+                after_library: self.after_library,
+            },
+            None,
+        );
         callback
             .respond_html(&body)
             .await
@@ -102,7 +156,11 @@ pub struct Playback {
 }
 
 impl Playback {
-    pub(crate) async fn prepare_authorization() -> Result<PlaybackAuthorization> {
+    /// `after_library` says whether the listener reaches this page from the
+    /// library sign-in, which makes it the second of two steps.
+    pub(crate) async fn prepare_authorization(
+        after_library: bool,
+    ) -> Result<PlaybackAuthorization> {
         let listener = TcpListener::bind("127.0.0.1:8898")
             .await
             .context("could not listen for the Spotify playback callback")?;
@@ -117,6 +175,7 @@ impl Playback {
             csrf_token,
             pkce_verifier,
             listener,
+            after_library,
         })
     }
 
@@ -124,13 +183,6 @@ impl Playback {
         load_saved_token: bool,
         authorization: Option<PlaybackAuthorization>,
     ) -> Result<Self> {
-        let callback_page = success_page(OAuthStep::Playback, None);
-        let oauth =
-            OAuthClientBuilder::new(PLAYBACK_CLIENT_ID, PLAYBACK_REDIRECT_URI, vec!["streaming"])
-                .open_in_browser()
-                .with_custom_message(&callback_page)
-                .build()
-                .context("could not configure librespot authorization")?;
         let saved_refresh_token = if load_saved_token {
             load_playback_refresh_token().await.context(
                 "could not read playback credentials from Keychain; choose Always Allow when macOS asks",
@@ -139,65 +191,34 @@ impl Playback {
             None
         };
         log::info!("playback: credentials read from Keychain");
-        let token = match saved_refresh_token {
-            Some(refresh_token) => {
-                let refreshed = oauth.refresh_token_async(&refresh_token).await;
-                log::info!("playback: access token refreshed");
-                let mut token = match refreshed {
-                    Ok(token) => token,
-                    Err(_) => match authorization {
-                        Some(authorization) => {
-                            let token = authorization.authorize().await?;
-                            return Self::connect_with_oauth_token(token).await;
-                        }
-                        None => oauth
-                            .get_access_token_async()
-                            .await
-                            .context("could not reauthorize librespot playback")?,
-                    },
-                };
-                if token.refresh_token.is_empty() {
-                    token.refresh_token = refresh_token;
-                }
-                token
+        let refreshed = match saved_refresh_token {
+            Some(refresh_token) => refresh_playback_token(refresh_token).await,
+            None => {
+                log::warn!("playback: no saved credentials");
+                Err(PlaybackSignInRequired.into())
             }
-            None => match authorization {
-                Some(authorization) => {
-                    let token = authorization.authorize().await?;
-                    return Self::connect_with_oauth_token(token).await;
-                }
-                None => oauth
-                    .get_access_token_async()
-                    .await
-                    .context("could not authorize librespot playback")?,
-            },
         };
-        if token.refresh_token.is_empty() {
-            return Err(anyhow!("Spotify returned an empty playback refresh token"));
-        }
-        let access_token = token.access_token;
-        persist_playback_refresh_token(token.refresh_token).await?;
-        Self::connect_with_access_token(access_token).await
+        // Without a refreshed token or a prepared authorization nothing here
+        // may open the browser, so the caller has to ask the listener to
+        // sign in.
+        let token = match (refreshed, authorization) {
+            (Ok(token), _) => token,
+            (Err(error), Some(authorization)) if error.is::<PlaybackSignInRequired>() => {
+                authorization.authorize().await?
+            }
+            (Err(error), _) => return Err(error),
+        };
+        Self::connect_with_oauth_token(token).await
     }
 
     pub async fn reconnect() -> Result<Self> {
-        let refresh_token = load_playback_refresh_token()
-            .await?
-            .context("Spotify playback credentials are not available")?;
-        let oauth =
-            OAuthClientBuilder::new(PLAYBACK_CLIENT_ID, PLAYBACK_REDIRECT_URI, vec!["streaming"])
-                .build()
-                .context("could not configure librespot reconnection")?;
-        let mut token = oauth
-            .refresh_token_async(&refresh_token)
-            .await
-            .context("could not refresh librespot playback credentials")?;
-        if token.refresh_token.is_empty() {
-            token.refresh_token = refresh_token;
-        }
-        let access_token = token.access_token;
+        let refresh_token = load_playback_refresh_token().await?.ok_or_else(|| {
+            log::warn!("playback: no saved credentials to reconnect with");
+            PlaybackSignInRequired
+        })?;
+        let token = refresh_playback_token(refresh_token).await?;
         persist_playback_refresh_token(token.refresh_token).await?;
-        Self::connect_with_access_token(access_token).await
+        Self::connect_with_access_token(token.access_token).await
     }
 
     async fn connect_with_oauth_token(token: PlaybackOAuthToken) -> Result<Self> {
@@ -381,7 +402,29 @@ pub async fn delete_playback_refresh_token() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Playback, extract_track_uris, validate_refresh_token};
+    use super::{
+        Playback, PlaybackSignInRequired, extract_track_uris, refresh_error, validate_refresh_token,
+    };
+    use oauth2::basic::{BasicErrorResponse, BasicErrorResponseType};
+    use oauth2::{RequestTokenError, StandardErrorResponse};
+
+    #[test]
+    fn a_refresh_spotify_rejects_requires_sign_in() {
+        let invalid_grant: BasicErrorResponse =
+            StandardErrorResponse::new(BasicErrorResponseType::InvalidGrant, None, None);
+        let rejected = RequestTokenError::<std::io::Error, _>::ServerResponse(invalid_grant);
+
+        assert!(refresh_error(rejected).is::<PlaybackSignInRequired>());
+    }
+
+    #[test]
+    fn a_refresh_that_got_no_answer_does_not_require_sign_in() {
+        let offline = RequestTokenError::Request(std::io::Error::other("network is down"));
+        let unreadable = RequestTokenError::<std::io::Error, _>::Other("empty reply".to_owned());
+
+        assert!(!refresh_error(offline).is::<PlaybackSignInRequired>());
+        assert!(!refresh_error(unreadable).is::<PlaybackSignInRequired>());
+    }
 
     #[test]
     fn empty_refresh_tokens_are_rejected() {
@@ -394,7 +437,7 @@ mod tests {
 
     #[tokio::test]
     async fn prepared_authorization_has_pkce_state_and_expected_redirect() {
-        let authorization = Playback::prepare_authorization().await.unwrap();
+        let authorization = Playback::prepare_authorization(false).await.unwrap();
         let url = url::Url::parse(authorization.url()).unwrap();
         let parameters = url
             .query_pairs()

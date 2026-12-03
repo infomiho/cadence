@@ -265,6 +265,14 @@ fn classify_client_error(error: &rspotify::ClientError) -> ErrorKind {
     }
 }
 
+pub(crate) async fn open_in_browser(url: &str) -> Result<()> {
+    let url = url.to_owned();
+    tokio::task::spawn_blocking(move || open::that(url))
+        .await
+        .context("browser task failed")??;
+    Ok(())
+}
+
 fn playlist_tracks_error(error: anyhow::Error) -> anyhow::Error {
     match classify_error(&error) {
         ErrorKind::Forbidden => PlaylistNotAccessible.into(),
@@ -353,10 +361,8 @@ impl Spotify {
     pub async fn authorize(&mut self, playback_authorization_url: Option<&str>) -> Result<()> {
         if self.is_authorized().await? {
             if let Some(url) = playback_authorization_url {
-                let url = url.to_owned();
-                tokio::task::spawn_blocking(move || open::that(url))
+                open_in_browser(url)
                     .await
-                    .context("browser task failed")?
                     .context("could not open the Spotify playback authorization page")?;
             }
             return Ok(());

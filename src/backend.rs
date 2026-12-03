@@ -15,9 +15,12 @@ use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender};
 
 use crate::{
     model::{Album, Artist, CachedLibrary, LibraryFingerprint, Playlist, Track, UserProfile},
-    playback::{Playback, PlaybackAuthorization, delete_playback_refresh_token},
+    playback::{
+        Playback, PlaybackAuthorization, PlaybackSignInRequired, delete_playback_refresh_token,
+    },
     spotify::{
-        ClientIdSource, Spotify, SpotifyConfiguration, resolve_configuration, valid_client_id,
+        ClientIdSource, Spotify, SpotifyConfiguration, open_in_browser, resolve_configuration,
+        valid_client_id,
     },
     storage::{PlaybackSnapshot, Store},
 };
@@ -266,6 +269,8 @@ pub enum BackendCommand {
     Logout {
         generation: u64,
     },
+    /// Runs the playback browser sign-in for the account already signed in.
+    SignInToPlayback,
     ConfigureSpotify {
         generation: u64,
         client_id: String,
@@ -413,6 +418,9 @@ pub enum BackendEvent {
         error: String,
     },
     PlaybackFailed(String),
+    /// The saved playback credentials no longer work. The account stays
+    /// signed in; only playback waits for `SignInToPlayback`.
+    PlaybackSignInRequired,
     TrackFailed {
         spotify_uri: String,
         error: String,
@@ -867,12 +875,7 @@ async fn run(
                 continue;
             }
             reconnected = finished(&mut worker.connection.reconnect) => {
-                worker.connection.finish_reconnect(reconnected, &worker.events);
-                if let Some((tracks, index)) = worker.connection.pending_play.take()
-                    && let Err(error) = worker.play_context(tracks, index).await
-                {
-                    send_error(&worker.events, error);
-                }
+                worker.finish_reconnect(reconnected).await;
                 continue;
             }
             connected = finished(&mut worker.connection.connect) => {
@@ -1048,6 +1051,7 @@ impl Worker {
                 self.logout(generation);
                 Ok(())
             }
+            BackendCommand::SignInToPlayback => self.sign_in_to_playback().await,
             BackendCommand::ReloadLibrary { respond } => {
                 self.reload_library(respond);
                 Ok(())
@@ -1114,7 +1118,10 @@ impl Worker {
             }
         };
         if let Err(error) = result {
-            send_error(&self.events, error);
+            match error.downcast_ref::<PlaybackSignInRequired>() {
+                Some(PlaybackSignInRequired) => self.prompt_for_playback_sign_in(),
+                None => send_error(&self.events, error),
+            }
         }
         None
     }
@@ -1303,6 +1310,10 @@ impl Worker {
         if self.connection.is_connecting() {
             self.connection.hold_play(tracks, index);
             return Ok(());
+        }
+        if self.needs_playback_sign_in() {
+            let _ = self.events.send(BackendEvent::PlaybackSettled);
+            return Err(PlaybackSignInRequired.into());
         }
         let spotify_uri = tracks
             .get(index)
@@ -1564,6 +1575,7 @@ impl Worker {
 
     async fn finish_connect(&mut self, connected: Finished<Result<Playback>>) {
         self.connection.connect = None;
+        self.connection.authorization_url = None;
         match connected {
             Some(Ok(Ok(player))) => {
                 log::info!("playback: connected");
@@ -1589,12 +1601,16 @@ impl Worker {
                     send_error(&self.events, error);
                 }
             }
-            Some(Ok(Err(error))) => {
-                self.connection.fail_pending_play(&error, &self.events);
-                let _ = self
-                    .events
-                    .send(BackendEvent::PlaybackFailed(error.to_string()));
-            }
+            Some(Ok(Err(error))) => match error.downcast_ref::<PlaybackSignInRequired>() {
+                // A held play stays held for the session the sign-in brings.
+                Some(PlaybackSignInRequired) => self.require_playback_sign_in().await,
+                None => {
+                    self.connection.fail_pending_play(&error, &self.events);
+                    let _ = self
+                        .events
+                        .send(BackendEvent::PlaybackFailed(error.to_string()));
+                }
+            },
             Some(Err(error)) => {
                 self.connection.fail_pending_play(&error, &self.events);
                 send_error(&self.events, error);
@@ -1602,6 +1618,63 @@ impl Worker {
             None => {}
         }
         self.connection.connect_restoring = false;
+    }
+
+    async fn finish_reconnect(&mut self, reconnected: Finished<Result<Playback>>) {
+        if self.connection.finish_reconnect(reconnected, &self.events) {
+            // A held play stays held for the session the sign-in brings.
+            self.require_playback_sign_in().await;
+            return;
+        }
+        if let Some((tracks, index)) = self.connection.pending_play.take()
+            && let Err(error) = self.play_context(tracks, index).await
+        {
+            send_error(&self.events, error);
+        }
+    }
+
+    /// Playback waits for a browser sign-in while the account, library and
+    /// search keep working.
+    async fn require_playback_sign_in(&mut self) {
+        self.playback_credentials_invalidated = true;
+        if let Err(error) = self.store.set_playback_credentials_invalidated(true).await {
+            send_error(&self.events, error);
+        }
+        self.prompt_for_playback_sign_in();
+    }
+
+    fn prompt_for_playback_sign_in(&self) {
+        let _ = self.events.send(BackendEvent::PlaybackSignInRequired);
+    }
+
+    /// Runs the playback browser sign-in for the signed-in account. The Web
+    /// API token is left alone.
+    async fn sign_in_to_playback(&mut self) -> Result<()> {
+        let authorized = self.spotify.is_authorized().await?;
+        let pending_authorization_url = self.connection.pending_authorization_url();
+        let started = match playback_sign_in_step(authorized, pending_authorization_url) {
+            PlaybackSignInStep::Ignore => Ok(()),
+            PlaybackSignInStep::ReopenBrowser(url) => open_in_browser(&url).await,
+            PlaybackSignInStep::Start => self.start_playback_sign_in().await,
+        };
+        if let Err(error) = started {
+            let _ = self
+                .events
+                .send(BackendEvent::PlaybackFailed(error.to_string()));
+        }
+        Ok(())
+    }
+
+    async fn start_playback_sign_in(&mut self) -> Result<()> {
+        let authorization = Playback::prepare_authorization(false).await?;
+        open_in_browser(authorization.url())
+            .await
+            .context("could not open the Spotify playback authorization page")?;
+        self.connection.begin_connect(PlaybackConnectionRequest {
+            load_saved_token: false,
+            authorization: Some(authorization),
+        });
+        Ok(())
     }
 
     async fn finish_favorite_refresh(&mut self, refreshed: Finished<Result<Vec<Track>>>) {
@@ -1862,10 +1935,21 @@ impl Worker {
     }
 
     fn connected_player(&self) -> Result<&Playback> {
-        self.connection
-            .player
-            .as_ref()
-            .context("Spotify playback is not connected")
+        if let Some(player) = &self.connection.player {
+            return Ok(player);
+        }
+        if self.needs_playback_sign_in() {
+            return Err(PlaybackSignInRequired.into());
+        }
+        Err(anyhow!("Spotify playback is not connected"))
+    }
+
+    /// True while no session exists and none is on its way, because only a
+    /// browser sign-in can start one.
+    fn needs_playback_sign_in(&self) -> bool {
+        self.connection.player.is_none()
+            && !self.connection.is_connecting()
+            && self.playback_credentials_invalidated
     }
 
     fn configuration_is_from_environment(&self) -> bool {
@@ -2168,9 +2252,36 @@ struct PlaybackConnection {
     /// A play requested while the session was still connecting, started as
     /// soon as it is up so the first click after launch is not lost.
     pending_play: Option<(Vec<Track>, usize)>,
+    /// The page the connect in flight waits on the listener to approve.
+    authorization_url: Option<String>,
+}
+
+/// What a request to sign in to playback should do.
+#[derive(Debug, Eq, PartialEq)]
+enum PlaybackSignInStep {
+    Ignore,
+    /// A sign-in is already waiting on the browser. Starting another would
+    /// invalidate the page the listener has open.
+    ReopenBrowser(String),
+    Start,
+}
+
+fn playback_sign_in_step(
+    authorized: bool,
+    pending_authorization_url: Option<&str>,
+) -> PlaybackSignInStep {
+    match pending_authorization_url {
+        _ if !authorized => PlaybackSignInStep::Ignore,
+        Some(url) => PlaybackSignInStep::ReopenBrowser(url.to_owned()),
+        None => PlaybackSignInStep::Start,
+    }
 }
 
 impl PlaybackConnection {
+    fn pending_authorization_url(&self) -> Option<&str> {
+        self.connect.as_ref().and(self.authorization_url.as_deref())
+    }
+
     fn disconnect(&mut self) {
         if let Some(player) = self.player.take() {
             player.stop();
@@ -2225,6 +2336,10 @@ impl PlaybackConnection {
         self.abort_attempts();
         self.reconnect_pending = false;
         self.disconnect();
+        self.authorization_url = request
+            .authorization
+            .as_ref()
+            .map(|authorization| authorization.url().to_owned());
         self.connect = Some(tokio::spawn(Playback::connect(
             request.load_saved_token,
             request.authorization,
@@ -2255,13 +2370,21 @@ impl PlaybackConnection {
         }
     }
 
+    /// Returns true when Spotify rejected the saved credentials: retrying
+    /// cannot help, so reconnecting stops until the listener signs in.
     fn finish_reconnect(
         &mut self,
         reconnected: Finished<Result<Playback>>,
         events: &UnboundedSender<BackendEvent>,
-    ) {
+    ) -> bool {
         self.reconnect = None;
         match reconnected {
+            Some(Ok(Err(error))) if error.is::<PlaybackSignInRequired>() => {
+                log::warn!("playback: reconnect needs sign-in");
+                self.disconnect();
+                self.reconnect_pending = false;
+                return true;
+            }
             Some(Ok(Ok(player))) => {
                 log::info!("playback: reconnected");
                 self.adopt(player, events);
@@ -2278,6 +2401,7 @@ impl PlaybackConnection {
             Some(Err(error)) => send_error(events, error),
             None => {}
         }
+        false
     }
 }
 
@@ -2488,7 +2612,8 @@ async fn authorize_account(
     playback_credentials_invalidated: bool,
 ) -> Result<AuthorizationSuccess> {
     let playback_authorization = if needs_playback && playback_credentials_invalidated {
-        Some(Playback::prepare_authorization().await?)
+        let after_library = !spotify.is_authorized().await?;
+        Some(Playback::prepare_authorization(after_library).await?)
     } else {
         None
     };
@@ -2728,8 +2853,9 @@ async fn send_local_state(store: &BlockingStore, events: &UnboundedSender<Backen
 mod tests {
     use super::{
         Arc, AtomicU64, BackendCommand, BackendEvent, BlockingStore, PlaybackConnection,
-        SharedFingerprint, Spotify, build_radio_context, favorite_needs_catalog_refresh,
-        send_command, spawn_library_load,
+        PlaybackSignInRequired, PlaybackSignInStep, SharedFingerprint, Spotify, Startup, Worker,
+        build_radio_context, favorite_needs_catalog_refresh, playback_sign_in_step, send_command,
+        spawn_library_load,
     };
     use crate::model::{AlbumRef, ArtistRef, Provider, Track};
     use crate::storage::Store;
@@ -2829,6 +2955,195 @@ mod tests {
             errors,
             ["Unable to load your Spotify profile: Spotify is not authorized"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_spotify_rejects_asks_for_sign_in_instead_of_retrying() {
+        let (mut worker, store, mut received) = signed_out_worker().await;
+        worker.connection.reconnect_pending = true;
+
+        worker
+            .finish_reconnect(Some(Ok(Err(PlaybackSignInRequired.into()))))
+            .await;
+
+        assert!(!worker.connection.reconnect_pending);
+        assert!(worker.playback_credentials_invalidated);
+        assert!(
+            store
+                .call(|store| store.spotify_playback_credentials_invalidated())
+                .await
+                .unwrap()
+        );
+        let mut sent = Vec::new();
+        while let Ok(event) = received.try_recv() {
+            sent.push(event);
+        }
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(is_playback_sign_in_prompt(&sent[0]));
+    }
+
+    async fn worker_needing_playback_sign_in() -> (
+        Worker,
+        BlockingStore,
+        tokio::sync::mpsc::UnboundedReceiver<BackendEvent>,
+    ) {
+        let (mut worker, store, received) = signed_out_worker().await;
+        worker
+            .finish_connect(Some(Ok(Err(PlaybackSignInRequired.into()))))
+            .await;
+        (worker, store, received)
+    }
+
+    fn is_playback_sign_in_prompt(event: &BackendEvent) -> bool {
+        matches!(event, BackendEvent::PlaybackSignInRequired)
+    }
+
+    #[tokio::test]
+    async fn a_connect_that_needs_sign_in_prompts_for_playback_only() {
+        let (worker, store, mut received) = worker_needing_playback_sign_in().await;
+
+        assert!(worker.playback_credentials_invalidated);
+        assert!(
+            store
+                .call(|store| store.spotify_playback_credentials_invalidated())
+                .await
+                .unwrap()
+        );
+        assert!(is_playback_sign_in_prompt(&received.try_recv().unwrap()));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_held_play_waits_for_the_playback_sign_in() {
+        let (mut worker, _, mut received) = signed_out_worker().await;
+        worker.connection.pending_play = Some((vec![favorite()], 0));
+
+        worker
+            .finish_connect(Some(Ok(Err(PlaybackSignInRequired.into()))))
+            .await;
+
+        assert!(worker.connection.pending_play.is_some());
+        assert!(is_playback_sign_in_prompt(&received.try_recv().unwrap()));
+        assert!(received.try_recv().is_err());
+    }
+
+    async fn signed_out_worker() -> (
+        Worker,
+        BlockingStore,
+        tokio::sync::mpsc::UnboundedReceiver<BackendEvent>,
+    ) {
+        let store = BlockingStore::from_store(Store::in_memory().unwrap());
+        let spotify = Spotify::from_client_id("0123456789abcdef0123456789abcdef", false)
+            .await
+            .unwrap();
+        let (events, received) = tokio::sync::mpsc::unbounded_channel();
+        let worker = Worker::new(
+            Startup {
+                store: store.clone(),
+                spotify,
+                configuration: None,
+                playback_snapshot: None,
+                playback_credentials_invalidated: false,
+            },
+            events,
+        );
+        (worker, store, received)
+    }
+
+    #[tokio::test]
+    async fn a_transient_connect_failure_does_not_prompt_for_sign_in() {
+        let (mut worker, store, mut received) = signed_out_worker().await;
+        let offline = anyhow::anyhow!("could not refresh Spotify playback credentials");
+
+        worker.finish_connect(Some(Ok(Err(offline)))).await;
+
+        assert!(!worker.playback_credentials_invalidated);
+        assert!(
+            !store
+                .call(|store| store.spotify_playback_credentials_invalidated())
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            BackendEvent::PlaybackFailed(_)
+        ));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_playback_sign_in_request_starts_reopens_or_is_ignored() {
+        let url = "https://accounts.spotify.com/authorize?state=first";
+
+        assert_eq!(playback_sign_in_step(true, None), PlaybackSignInStep::Start);
+        assert_eq!(
+            playback_sign_in_step(true, Some(url)),
+            PlaybackSignInStep::ReopenBrowser(url.to_owned())
+        );
+        assert_eq!(
+            playback_sign_in_step(false, None),
+            PlaybackSignInStep::Ignore
+        );
+        assert_eq!(
+            playback_sign_in_step(false, Some(url)),
+            PlaybackSignInStep::Ignore
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_connect_in_flight_has_a_pending_authorization_url() {
+        let mut connection = PlaybackConnection {
+            authorization_url: Some("https://accounts.spotify.com/authorize".to_owned()),
+            ..PlaybackConnection::default()
+        };
+        assert_eq!(connection.pending_authorization_url(), None);
+
+        connection.connect = Some(tokio::spawn(std::future::pending()));
+        assert_eq!(
+            connection.pending_authorization_url(),
+            Some("https://accounts.spotify.com/authorize")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_playback_sign_in_request_is_ignored_once_signed_out() {
+        let (mut worker, _, mut received) = signed_out_worker().await;
+        let (_, mut shutdown) = tokio::sync::watch::channel(false);
+
+        worker
+            .handle_command(BackendCommand::SignInToPlayback, &mut shutdown)
+            .await;
+
+        assert!(worker.connection.connect.is_none());
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn playback_commands_prompt_for_sign_in_while_it_is_required() {
+        let (mut worker, _, mut received) = worker_needing_playback_sign_in().await;
+        let (_, mut shutdown) = tokio::sync::watch::channel(false);
+        let play_a_track = BackendCommand::PlayContext {
+            tracks: vec![favorite()],
+            index: 0,
+        };
+
+        for command in [BackendCommand::Pause, play_a_track] {
+            while received.try_recv().is_ok() {}
+
+            worker.handle_command(command, &mut shutdown).await;
+
+            let mut prompts = 0;
+            while let Ok(event) = received.try_recv() {
+                match event {
+                    BackendEvent::Error(error) | BackendEvent::TrackFailed { error, .. } => {
+                        panic!("unexpected error: {error}")
+                    }
+                    event if is_playback_sign_in_prompt(&event) => prompts += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(prompts, 1);
+        }
     }
 
     #[tokio::test]

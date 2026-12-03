@@ -2,7 +2,11 @@ use base64::Engine as _;
 
 pub(crate) enum OAuthStep {
     Library,
-    Playback,
+    /// `after_library` is false when playback is the only sign-in, so the
+    /// page must not number it as the second step.
+    Playback {
+        after_library: bool,
+    },
 }
 
 pub(crate) fn success_page(step: OAuthStep, next_url: Option<&str>) -> String {
@@ -19,7 +23,23 @@ pub(crate) fn success_page(step: OAuthStep, next_url: Option<&str>) -> String {
             "Authorization is complete. Close this page and return to Cadence.",
             String::new(),
         ),
-        (OAuthStep::Playback, _) => (
+        (
+            OAuthStep::Playback {
+                after_library: false,
+            },
+            _,
+        ) => (
+            "Authorization complete",
+            "Cadence is ready",
+            "Playback is connected. Close this page and return to Cadence.",
+            String::new(),
+        ),
+        (
+            OAuthStep::Playback {
+                after_library: true,
+            },
+            _,
+        ) => (
             "Step 2 of 2",
             "Cadence is ready",
             "Playback is connected. Close this page and return to Cadence.",
@@ -94,8 +114,27 @@ mod tests {
         assert!(library.contains("Next step"));
         assert!(library.contains("a=1&amp;b=2"));
 
-        let playback = success_page(OAuthStep::Playback, None);
+        let playback = success_page(
+            OAuthStep::Playback {
+                after_library: true,
+            },
+            None,
+        );
         assert!(playback.contains("Step 2 of 2"));
+        assert!(playback.contains("Close this page"));
+    }
+
+    #[test]
+    fn a_playback_only_login_is_not_numbered_as_a_step() {
+        let playback = success_page(
+            OAuthStep::Playback {
+                after_library: false,
+            },
+            None,
+        );
+
+        assert!(!playback.contains("Step 2 of 2"));
+        assert!(playback.contains("Authorization complete"));
         assert!(playback.contains("Close this page"));
     }
 }

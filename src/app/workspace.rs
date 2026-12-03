@@ -1,6 +1,8 @@
 use super::*;
 
 use chrome::ToolbarEvent;
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::FocusTrapElement as _;
 use router::Router;
 
 /// The window's root: it owns where the listener is, composes the views around
@@ -29,6 +31,9 @@ pub(super) struct Workspace {
     pub(super) player_bar: Entity<player_bar::PlayerBar>,
     pub(super) queue_drawer: Entity<player_bar::QueueDrawer>,
     pub(super) focus_handle: FocusHandle,
+    playback_sign_in_focus: FocusHandle,
+    playback_sign_in_action_focus: FocusHandle,
+    playback_sign_in_logout_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -55,6 +60,14 @@ impl Workspace {
             &player,
             |this, _, _: &player::PlaybackUnavailable, cx| {
                 this.last_error = Some(SharedString::new_static(BACKEND_UNAVAILABLE));
+                cx.notify();
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &player,
+            window,
+            |this, _, _: &player::PlaybackSignInChanged, window, cx| {
+                this.focus_playback_sign_in(window, cx);
                 cx.notify();
             },
         ));
@@ -209,8 +222,152 @@ impl Workspace {
             player_bar,
             queue_drawer,
             focus_handle,
+            playback_sign_in_focus: cx.focus_handle(),
+            playback_sign_in_action_focus: cx.focus_handle().tab_stop(true),
+            playback_sign_in_logout_focus: cx.focus_handle().tab_stop(true),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Keyboard focus goes to the dialog's main action while it is up, and
+    /// back to the workspace once playback no longer needs a sign-in.
+    fn focus_playback_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = match self.player.read(cx).playback_sign_in_state() {
+            player::PlaybackSignIn::NotRequired => &self.focus_handle,
+            player::PlaybackSignIn::Required | player::PlaybackSignIn::WaitingForBrowser => {
+                &self.playback_sign_in_action_focus
+            }
+        };
+        window.focus(focus, cx);
+    }
+
+    /// Blocks the workspace until playback has a session again.
+    fn playback_sign_in(
+        &self,
+        palette: CadencePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let waiting = match self.player.read(cx).playback_sign_in_state() {
+            player::PlaybackSignIn::NotRequired => return None,
+            player::PlaybackSignIn::Required => false,
+            player::PlaybackSignIn::WaitingForBrowser => true,
+        };
+        let sign_in = cx.listener(|this, _, _, cx| {
+            this.player
+                .update(cx, |player, cx| player.begin_playback_sign_in(cx));
+        });
+        let (body, main_action) = if waiting {
+            (
+                "Finish logging in to Spotify in your browser. Cadence continues as soon as you're done.",
+                components::pill(
+                    palette,
+                    "playback-sign-in-retry",
+                    "Open browser again",
+                    false,
+                ),
+            )
+        } else {
+            (
+                "Cadence couldn't renew your Spotify playback login. Logging in opens your browser.",
+                components::pill(palette, "playback-sign-in", "Log in with Spotify", true),
+            )
+        };
+        let failure = self.player.read(cx).error().filter(|_| !waiting).cloned();
+        // Reversed so the main action is first in the Tab order and still
+        // sits bottom right.
+        let footer = div()
+            .mt_6()
+            .flex()
+            .flex_row_reverse()
+            .items_center()
+            .justify_between()
+            .child(
+                main_action
+                    .test_support()
+                    .track_focus(&self.playback_sign_in_action_focus)
+                    .on_click(sign_in),
+            )
+            .child(
+                components::text_button(palette, "playback-sign-in-logout", "Log out")
+                    .test_support()
+                    .track_focus(&self.playback_sign_in_logout_focus)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.player
+                            .update(cx, |player, cx| player.end_playback_sign_in(cx));
+                        this.logout(cx);
+                    })),
+            );
+        let dialog = div()
+            .w(tokens::DIALOG_WIDTH)
+            .p_6()
+            .rounded(tokens::PANEL_RADIUS)
+            .border_1()
+            .border_color(rgb(palette.border))
+            .bg(rgb(palette.surface))
+            .shadow_lg()
+            .child(
+                div()
+                    .text_size(tokens::STEP_TITLE_TEXT)
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text_primary))
+                    .child("Log in again to play music"),
+            )
+            .child(
+                div()
+                    .mt_2p5()
+                    .text_size(tokens::BODY_TEXT)
+                    .line_height(relative(1.5))
+                    .text_color(rgb(palette.text))
+                    .child(body),
+            )
+            .when_some(failure, |dialog, failure| {
+                dialog.child(
+                    div()
+                        .id("playback-sign-in-error")
+                        .test_support()
+                        .mt_4()
+                        .pl_2()
+                        .border_l_1()
+                        .border_color(rgb(palette.danger))
+                        .text_size(tokens::BODY_TEXT)
+                        .text_color(rgb(palette.text_primary))
+                        .child(failure),
+                )
+            })
+            .when(waiting, |dialog| {
+                dialog.child(
+                    div()
+                        .id("playback-sign-in-waiting")
+                        .test_support()
+                        .mt_4()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Spinner::new().small())
+                        .child(
+                            div()
+                                .text_size(tokens::BODY_TEXT)
+                                .text_color(rgb(palette.text_muted))
+                                .child("Waiting for browser…"),
+                        ),
+                )
+            })
+            .child(footer)
+            .focus_trap("playback-sign-in-trap", &self.playback_sign_in_focus);
+        Some(
+            div()
+                .id("playback-sign-in-dialog")
+                .test_support()
+                .occlude()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(palette.scrim)
+                .child(dialog)
+                .into_any_element(),
+        )
     }
 
     fn update_system_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -352,6 +509,7 @@ impl Render for Workspace {
         let action_notice = self.action_notice_banner(palette, cx);
 
         let scrim = self.signed_out_scrim(palette, cx);
+        let playback_sign_in = self.playback_sign_in(palette, cx);
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_compact_layout(compact_layout, cx)
         });
@@ -426,6 +584,9 @@ impl Render for Workspace {
             .child(self.player_bar.clone())
             .when_some(scrim, |root, scrim| root.child(deferred(scrim)))
             .when_some(action_notice, |root, notice| root.child(notice))
+            .when_some(playback_sign_in, |root, dialog| {
+                root.child(deferred(dialog))
+            })
             .when(app_change_open, |root| {
                 root.child(deferred(self.app_change_confirmation(palette, cx)))
             })

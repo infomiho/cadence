@@ -20,6 +20,9 @@ enum Scene {
     QueueFocus {
         open: bool,
     },
+    PlaybackSignIn {
+        pending: bool,
+    },
 }
 
 fn scenes() -> Vec<(&'static str, Scene)> {
@@ -80,6 +83,11 @@ fn scenes() -> Vec<(&'static str, Scene)> {
         ),
         ("queue-focus", Scene::QueueFocus { open: false }),
         ("queue-open-focus", Scene::QueueFocus { open: true }),
+        ("playback-sign-in", Scene::PlaybackSignIn { pending: false }),
+        (
+            "playback-sign-in-pending",
+            Scene::PlaybackSignIn { pending: true },
+        ),
     ]
 }
 
@@ -135,6 +143,14 @@ fn capture(scene: Scene, theme: ThemePreference, width: f32) -> image::RgbaImage
                             .expect("save autoplay");
                         workspace.settings.update(cx, |_, cx| cx.notify());
                     }
+                }
+                Scene::PlaybackSignIn { pending } => {
+                    workspace.player.update(cx, |player, cx| {
+                        player.handle_backend_event(BackendEvent::PlaybackSignInRequired, cx);
+                        if pending {
+                            player.begin_playback_sign_in(cx);
+                        }
+                    });
                 }
                 Scene::Queue { open, .. } => {
                     workspace

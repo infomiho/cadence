@@ -9,6 +9,19 @@ pub(super) struct PlaybackUnavailable;
 
 impl EventEmitter<PlaybackUnavailable> for Player {}
 
+/// How far the browser sign-in that playback waits on has got.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PlaybackSignIn {
+    NotRequired,
+    Required,
+    WaitingForBrowser,
+}
+
+/// Reported when [`Player::playback_sign_in_state`] moved.
+pub(super) struct PlaybackSignInChanged;
+
+impl EventEmitter<PlaybackSignInChanged> for Player {}
+
 /// Playback state that belongs to the process rather than to a window.
 pub(super) struct Player {
     backend: BackendHandle,
@@ -27,6 +40,7 @@ pub(super) struct Player {
     volume_before_mute: f32,
     volume_dragging: bool,
     error: Option<SharedString>,
+    playback_sign_in: PlaybackSignIn,
 }
 
 impl Player {
@@ -46,6 +60,7 @@ impl Player {
             volume_before_mute: 0.72,
             volume_dragging: false,
             error: None,
+            playback_sign_in: PlaybackSignIn::NotRequired,
         }
     }
 
@@ -97,6 +112,27 @@ impl Player {
 
     pub(super) fn error(&self) -> Option<&SharedString> {
         self.error.as_ref()
+    }
+
+    pub(super) fn playback_sign_in_state(&self) -> PlaybackSignIn {
+        self.playback_sign_in
+    }
+
+    pub(super) fn begin_playback_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.backend.send(BackendCommand::SignInToPlayback);
+        self.set_playback_sign_in(PlaybackSignIn::WaitingForBrowser, cx);
+    }
+
+    pub(super) fn end_playback_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.set_playback_sign_in(PlaybackSignIn::NotRequired, cx);
+    }
+
+    fn set_playback_sign_in(&mut self, playback_sign_in: PlaybackSignIn, cx: &mut Context<Self>) {
+        if self.playback_sign_in != playback_sign_in {
+            self.playback_sign_in = playback_sign_in;
+            cx.emit(PlaybackSignInChanged);
+            cx.notify();
+        }
     }
 
     pub(super) fn is_current_track(&self, track: &model::Track) -> bool {
@@ -328,6 +364,7 @@ impl Player {
         self.clock.reset(0, cx.background_executor().now());
         self.saved_position_ms = 0;
         self.error = None;
+        self.set_playback_sign_in(PlaybackSignIn::NotRequired, cx);
         cx.notify();
     }
 
@@ -341,6 +378,7 @@ impl Player {
         match event {
             BackendEvent::PlaybackReady => {
                 self.error = None;
+                self.set_playback_sign_in(PlaybackSignIn::NotRequired, cx);
                 self.backend.send(BackendCommand::SetVolume(self.volume));
             }
             BackendEvent::PlaybackReconnecting => {
@@ -455,6 +493,13 @@ impl Player {
             }
             BackendEvent::PlaybackFailed(error) => {
                 self.error = Some(error.into());
+                if self.playback_sign_in == PlaybackSignIn::WaitingForBrowser {
+                    self.set_playback_sign_in(PlaybackSignIn::Required, cx);
+                }
+            }
+            BackendEvent::PlaybackSignInRequired => {
+                self.error = None;
+                self.set_playback_sign_in(PlaybackSignIn::Required, cx);
             }
             BackendEvent::TrackFailed { spotify_uri, error } => {
                 // librespot parks on a track it cannot open rather than
