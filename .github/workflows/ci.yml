@@ -20,19 +20,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cargo fmt --all --check
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --locked
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - uses: jdx/mr-boxington-action@v1
+      - run: mbx build --locked
+      - run: mbx clippy --all-targets --locked -- -D warnings
+      - run: mbx test --locked
       - name: Native visual regression checks
         id: native
         run: |
           sw_vers > target/ui-environment.txt
           uname -m >> target/ui-environment.txt
           system_profiler SPDisplaysDataType >> target/ui-environment.txt
-          cargo test --test ui_rendering --locked
+          mbx test --test ui_rendering --locked
       - uses: actions/upload-artifact@v7
         if: failure() && steps.native.outcome == 'failure'
         with:
@@ -51,13 +49,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cargo fmt --manifest-path web/Cargo.toml -- --check
-      - uses: Swatinem/rust-cache@v2
+      - uses: jdx/mr-boxington-action@v1
         with:
-          workspaces: web
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --locked --manifest-path web/Cargo.toml
-      - run: cargo clippy --all-targets --locked --manifest-path web/Cargo.toml -- -D warnings
-      - run: cargo test --locked --manifest-path web/Cargo.toml
+          working-directory: web
+      - run: mbx build --locked --manifest-path web/Cargo.toml
+      - run: mbx clippy --all-targets --locked --manifest-path web/Cargo.toml -- -D warnings
+      - run: mbx test --locked --manifest-path web/Cargo.toml
       - name: Assets stay in sync
         run: |
           cmp assets/cadence-mark.svg web/static/cadence-mark.svg
