@@ -1,21 +1,20 @@
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use futures::TryStreamExt;
 use gpui_kit::SharedString;
 use keyring::Entry;
-use rspotify::{
-    AuthCodePkceSpotify, Config, Credentials, OAuth, Token,
-    model::{
-        AlbumId, AlbumType, ArtistId, FullAlbum, FullArtist, FullTrack, Id, Image, Market,
-        PlayableItem, PlaylistId, SavedTrack, SearchResult, SearchType, SimplifiedAlbum,
-        SimplifiedArtist, SimplifiedPlaylist, SimplifiedTrack, TrackId,
-    },
-    prelude::{BaseClient, OAuthClient},
-    scopes,
+use oauth2::{
+    AuthUrl, AuthorizationCode, ClientId, CsrfToken, EndpointNotSet, EndpointSet,
+    PkceCodeChallenge, RedirectUrl, Scope, TokenResponse, TokenUrl, basic::BasicClient,
 };
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     net::TcpListener,
+    sync::Mutex as AsyncMutex,
     time::{Duration, timeout},
 };
 
@@ -26,16 +25,31 @@ use crate::{
     oauth_page::{OAuthStep, success_page},
 };
 
+const API_BASE_URL: &str = "https://api.spotify.com/v1/";
+const AUTH_URL: &str = "https://accounts.spotify.com/authorize";
+const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
+const SCOPES: &[&str] = &[
+    "streaming",
+    "user-library-read",
+    "playlist-read-private",
+    "playlist-read-collaborative",
+    "user-read-private",
+];
 const KEYCHAIN_SERVICE: &str = "dev.twoducks.cadence";
 const KEYCHAIN_ACCOUNT: &str = "oauth-token";
+const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const TOKEN_EXPIRY_MARGIN_SECS: u64 = 10;
 const LOGGED_OUT_CREDENTIAL: &str = "cadence-logged-out";
 /// Spotify's page-size ceiling, used for the head probes.
 const HEAD_PAGE_SIZE: u32 = 50;
 /// How many single-track lookups overlap: enough to fit a 30-track radio
 /// seed inside its timeout, small enough not to burst the rate limit.
 const RESOLVE_CONCURRENCY: usize = 4;
+
+type SpotifyOAuthClient =
+    BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientIdSource {
@@ -75,10 +89,7 @@ pub fn valid_client_id(client_id: &str) -> bool {
 }
 
 /// What a failed Spotify request means for the caller, recovered from the
-/// error chain before it is flattened into text. rspotify has no rate-limit
-/// handling of its own; the 429 status and its Retry-After header only
-/// survive inside `HttpError::StatusCode`, so this is the one place that
-/// reads them.
+/// error chain before it is flattened into text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorKind {
     /// The app exceeded Spotify's rolling rate-limit window. Retry no
@@ -139,6 +150,32 @@ impl std::fmt::Display for RateLimitActive {
 }
 
 impl std::error::Error for RateLimitActive {}
+
+#[derive(Debug)]
+enum SpotifyApiError {
+    Status {
+        status: u16,
+        retry_after: Option<Duration>,
+        detail: String,
+    },
+    Transport(String),
+    InvalidToken,
+}
+
+impl std::fmt::Display for SpotifyApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status { status, detail, .. } if !detail.is_empty() => {
+                write!(f, "Spotify API returned HTTP {status}: {detail}")
+            }
+            Self::Status { status, .. } => write!(f, "Spotify API returned HTTP {status}"),
+            Self::Transport(message) => write!(f, "Spotify request failed: {message}"),
+            Self::InvalidToken => f.write_str("Spotify access token is invalid"),
+        }
+    }
+}
+
+impl std::error::Error for SpotifyApiError {}
 
 /// Fallback cooldown growth per consecutive 429 without a Retry-After
 /// answer, and its cap.
@@ -209,17 +246,24 @@ fn fallback_cooldown(strikes: u32) -> Duration {
 }
 
 fn jitter() -> Duration {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos() as u64;
     Duration::from_millis(nanos % (RATE_LIMIT_MAX_JITTER_MS + 1))
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
     for cause in error.chain() {
-        if let Some(client_error) = cause.downcast_ref::<rspotify::ClientError>() {
-            return classify_client_error(client_error);
+        if let Some(api_error) = cause.downcast_ref::<SpotifyApiError>() {
+            return classify_api_error(api_error);
         }
         if let Some(cooldown) = cause.downcast_ref::<RateLimitActive>() {
             return ErrorKind::RateLimited {
@@ -239,29 +283,23 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
     ErrorKind::Other
 }
 
-fn classify_client_error(error: &rspotify::ClientError) -> ErrorKind {
-    use rspotify::http::HttpError;
+fn classify_api_error(error: &SpotifyApiError) -> ErrorKind {
     match error {
-        rspotify::ClientError::InvalidToken => ErrorKind::AuthExpired,
-        rspotify::ClientError::Io(_) => ErrorKind::Transient,
-        rspotify::ClientError::Http(http) => match http.as_ref() {
-            HttpError::Client(_) => ErrorKind::Transient,
-            HttpError::StatusCode(response) => match response.status().as_u16() {
-                429 => ErrorKind::RateLimited {
-                    retry_after: response
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|seconds| seconds.parse().ok())
-                        .map(Duration::from_secs),
-                },
-                401 => ErrorKind::AuthExpired,
-                403 => ErrorKind::Forbidden,
-                500..=599 => ErrorKind::Transient,
-                _ => ErrorKind::Other,
+        SpotifyApiError::InvalidToken => ErrorKind::AuthExpired,
+        SpotifyApiError::Transport(_) => ErrorKind::Transient,
+        SpotifyApiError::Status {
+            status,
+            retry_after,
+            ..
+        } => match status {
+            429 => ErrorKind::RateLimited {
+                retry_after: *retry_after,
             },
+            401 => ErrorKind::AuthExpired,
+            403 => ErrorKind::Forbidden,
+            500..=599 => ErrorKind::Transient,
+            _ => ErrorKind::Other,
         },
-        _ => ErrorKind::Other,
     }
 }
 
@@ -280,81 +318,197 @@ fn playlist_tracks_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn convert_saved_track(saved: SavedTrack) -> Result<Option<Track>> {
-    if saved.track.is_local || saved.track.id.is_none() {
-        return Ok(None);
-    }
-    convert_track(saved.track).map(|track| track.is_displayable().then_some(track))
-}
-
 fn normalized_client_id(client_id: &str) -> Option<String> {
     let client_id = client_id.trim();
     (!client_id.is_empty()).then(|| client_id.to_owned())
 }
 
+fn validate_spotify_id<'a>(id: &'a str, kind: &str) -> Result<&'a str> {
+    if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        Ok(id)
+    } else {
+        bail!("invalid Spotify {kind} ID: {id}")
+    }
+}
+
+fn spotify_uri(kind: &str, id: &str) -> String {
+    format!("spotify:{kind}:{id}")
+}
+
+fn track_id_from_uri(uri: &str) -> Option<&str> {
+    uri.strip_prefix("spotify:track:")
+        .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
+fn oauth_client(client_id: &str) -> Result<SpotifyOAuthClient> {
+    Ok(BasicClient::new(ClientId::new(client_id.to_owned()))
+        .set_auth_uri(AuthUrl::new(AUTH_URL.to_owned())?)
+        .set_token_uri(TokenUrl::new(TOKEN_URL.to_owned())?)
+        .set_redirect_uri(RedirectUrl::new(REDIRECT_URI.to_owned())?))
+}
+
+fn classify_refresh_status(
+    status: u16,
+    retry_after: Option<Duration>,
+    body: &str,
+) -> anyhow::Error {
+    #[derive(Deserialize)]
+    struct OAuthErrorBody {
+        #[serde(default)]
+        error: String,
+        #[serde(default)]
+        error_description: String,
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<OAuthErrorBody>(body)
+        && !parsed.error.is_empty()
+    {
+        log::warn!(
+            "spotify: token refresh failed ({status}): {} ({})",
+            parsed.error,
+            parsed.error_description
+        );
+        match parsed.error.as_str() {
+            "invalid_grant" => return SpotifyApiError::InvalidToken.into(),
+            "temporarily_unavailable" | "server_error" => {
+                return SpotifyApiError::Transport(parsed.error).into();
+            }
+            _ => {}
+        }
+    }
+
+    let detail = extract_spotify_error_message(body);
+    SpotifyApiError::Status {
+        status,
+        retry_after,
+        detail,
+    }
+    .into()
+}
+
+fn parse_refresh_token_body(body: &str, fallback_refresh: Option<String>) -> Result<Token> {
+    #[derive(Deserialize)]
+    struct RefreshTokenResponse {
+        access_token: String,
+        #[serde(default)]
+        expires_in: Option<u64>,
+        #[serde(default)]
+        refresh_token: Option<String>,
+    }
+
+    let parsed: RefreshTokenResponse =
+        serde_json::from_str(body).context("could not parse Spotify token refresh response")?;
+    Ok(Token {
+        access_token: parsed.access_token,
+        expires_at_unix: parsed
+            .expires_in
+            .map(|seconds| now_unix_secs().saturating_add(seconds)),
+        refresh_token: parsed.refresh_token.or(fallback_refresh),
+    })
+}
+
+fn resolve_api_url(path_or_url: &str) -> Result<String> {
+    if path_or_url.starts_with(API_BASE_URL) {
+        Ok(path_or_url.to_owned())
+    } else if path_or_url.contains("://") {
+        bail!("refusing to send Spotify credentials to unexpected URL: {path_or_url}")
+    } else {
+        Ok(format!(
+            "{API_BASE_URL}{}",
+            path_or_url.trim_start_matches('/')
+        ))
+    }
+}
+
+fn parse_retry_after(headers: &oauth2_reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|seconds| seconds.parse().ok())
+        .map(Duration::from_secs)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Token {
+    access_token: String,
+    #[serde(default)]
+    expires_at_unix: Option<u64>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+impl Token {
+    fn from_oauth_response<T: TokenResponse>(
+        response: &T,
+        fallback_refresh: Option<String>,
+    ) -> Self {
+        let expires_at_unix = response
+            .expires_in()
+            .map(|duration| now_unix_secs().saturating_add(duration.as_secs()));
+        Self {
+            access_token: response.access_token().secret().to_owned(),
+            expires_at_unix,
+            refresh_token: response
+                .refresh_token()
+                .map(|token| token.secret().to_owned())
+                .or(fallback_refresh),
+        }
+    }
+
+    fn is_expired(&self) -> bool {
+        self.is_expired_at(now_unix_secs())
+    }
+
+    fn is_expired_at(&self, now_unix: u64) -> bool {
+        self.expires_at_unix.is_none_or(|expires_at| {
+            now_unix.saturating_add(TOKEN_EXPIRY_MARGIN_SECS) >= expires_at
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Spotify {
-    client: AuthCodePkceSpotify,
-    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    client_id: String,
+    http: oauth2_reqwest::Client,
+    oauth_http: oauth2_reqwest::Client,
+    token: Arc<AsyncMutex<Option<Token>>>,
+    refresh_lock: Arc<AsyncMutex<()>>,
     gate: Arc<RateLimitGate>,
 }
 
 impl Spotify {
     pub async fn from_client_id(client_id: &str, load_saved_token: bool) -> Result<Self> {
-        let credentials = Credentials::new_pkce(client_id);
-        let oauth = OAuth {
-            redirect_uri: REDIRECT_URI.to_owned(),
-            scopes: scopes!(
-                "streaming",
-                "user-library-read",
-                "playlist-read-private",
-                "playlist-read-collaborative",
-                "user-read-private"
-            ),
-            ..Default::default()
-        };
-        let config = Config {
-            token_refreshing: false,
-            ..Default::default()
-        };
-        let client = AuthCodePkceSpotify::with_config(credentials, oauth, config);
+        let http = oauth2_reqwest::ClientBuilder::new()
+            .timeout(API_REQUEST_TIMEOUT)
+            .build()
+            .context("could not build Spotify HTTP client")?;
+        let oauth_http = oauth2_reqwest::ClientBuilder::new()
+            .redirect(oauth2_reqwest::redirect::Policy::none())
+            .timeout(TOKEN_REQUEST_TIMEOUT)
+            .build()
+            .context("could not build Spotify OAuth HTTP client")?;
         let saved_token = if load_saved_token {
             credential_worker::run(TokenVault::load).await?
         } else {
             None
         };
-        if let Some(token) = saved_token {
-            *client
-                .token
-                .lock()
-                .await
-                .map_err(|_| anyhow!("could not lock Spotify token state"))? = Some(token);
-        }
         Ok(Self {
-            client,
-            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            client_id: client_id.to_owned(),
+            http,
+            oauth_http,
+            token: Arc::new(AsyncMutex::new(saved_token)),
+            refresh_lock: Arc::new(AsyncMutex::new(())),
             gate: Arc::new(RateLimitGate::default()),
         })
     }
 
     pub async fn is_authorized(&self) -> Result<bool> {
-        Ok(self
-            .client
-            .token
-            .lock()
-            .await
-            .map_err(|_| anyhow!("could not lock Spotify token state"))?
-            .is_some())
+        Ok(self.token.lock().await.is_some())
     }
 
     pub async fn logout(&self) -> Result<()> {
         let _refresh_guard = self.refresh_lock.lock().await;
-        *self
-            .client
-            .token
-            .lock()
-            .await
-            .map_err(|_| anyhow!("could not lock Spotify token state"))? = None;
+        *self.token.lock().await = None;
         credential_worker::run(TokenVault::delete).await
     }
 
@@ -370,31 +524,54 @@ impl Spotify {
         let listener = TcpListener::bind("127.0.0.1:8888")
             .await
             .context("could not listen for the Spotify authorization callback")?;
-        let authorize_url = self.client.get_authorize_url(None)?;
-        tokio::task::spawn_blocking(move || open::that(authorize_url))
+        let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
+        let oauth = oauth_client(&self.client_id)?;
+        let (authorize_url, csrf_token) = oauth
+            .authorize_url(CsrfToken::new_random)
+            .add_scopes(SCOPES.iter().map(|scope| Scope::new((*scope).to_owned())))
+            .set_pkce_challenge(pkce_challenge)
+            .url();
+        open_in_browser(authorize_url.as_str())
             .await
-            .context("browser task failed")?
             .context("could not open the Spotify authorization page")?;
 
         let mut callback = receive_callback(&listener, "/callback")
             .await
             .context("could not receive the Spotify authorization callback")?;
-        let code = self
-            .client
-            .parse_response_code(callback.url().as_str())
-            .context("Spotify did not return an authorization code")?;
-        timeout(TOKEN_REQUEST_TIMEOUT, self.client.request_token(&code))
-            .await
-            .context("Spotify token request timed out")??;
-        let token = self
-            .client
-            .token
-            .lock()
-            .await
-            .map_err(|_| anyhow!("could not lock Spotify token state"))?
-            .clone()
-            .context("Spotify did not return an access token")?;
-        credential_worker::run(move || TokenVault::save(&token)).await?;
+        let parameter = |name| {
+            callback
+                .url()
+                .query_pairs()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+        };
+        if let Some(error) = parameter("error") {
+            bail!("Spotify authorization failed: {error}");
+        }
+        let state = parameter("state").context("Spotify callback omitted state")?;
+        if state != csrf_token.secret().as_str() {
+            bail!("Spotify callback state did not match");
+        }
+        let code = parameter("code").context("Spotify did not return an authorization code")?;
+
+        let response = timeout(
+            TOKEN_REQUEST_TIMEOUT,
+            oauth
+                .exchange_code(AuthorizationCode::new(code))
+                .set_pkce_verifier(pkce_verifier)
+                .request_async(&self.oauth_http),
+        )
+        .await
+        .context("Spotify token request timed out")?
+        .map_err(|error| anyhow!("could not exchange Spotify authorization code: {error}"))?;
+
+        let token = Token::from_oauth_response(&response, None);
+        let token_to_save = token.clone();
+        {
+            let _refresh_guard = self.refresh_lock.lock().await;
+            credential_worker::run(move || TokenVault::save(&token_to_save)).await?;
+            *self.token.lock().await = Some(token);
+        }
 
         let body = success_page(OAuthStep::Library, playback_authorization_url);
         callback.respond_html(&body).await?;
@@ -405,23 +582,28 @@ impl Spotify {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        self.gated(async {
-            let result = self
-                .client
-                .search(query, SearchType::Track, None, None, Some(10), None)
-                .await?;
-            match result {
-                SearchResult::Tracks(page) => page
-                    .items
-                    .into_iter()
-                    .filter(|track| !track.is_local && track.id.is_some())
-                    .map(convert_track)
-                    .filter(|track| track.as_ref().is_ok_and(Track::is_displayable))
-                    .collect::<Result<Vec<_>>>(),
-                _ => bail!("Spotify returned an unexpected search result"),
-            }
-        })
-        .await
+        self.gated(self.search_tracks_request(query)).await
+    }
+
+    async fn search_tracks_request(&self, query: &str) -> Result<Vec<Track>> {
+        let response: SearchTracksResponse = self
+            .api_get(
+                "search",
+                &[("q", query), ("type", "track"), ("limit", "10")],
+            )
+            .await?;
+        response
+            .tracks
+            .items
+            .into_iter()
+            .flatten()
+            .filter(|track| !track.is_local && track.id.is_some())
+            .filter_map(|track| {
+                convert_track(track)
+                    .map(|track| track.is_displayable().then_some(track))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()
     }
 
     pub async fn search_playlists(&self, query: &str) -> Result<Vec<Playlist>> {
@@ -429,29 +611,31 @@ impl Spotify {
             return Ok(Vec::new());
         }
         self.gated(async {
-            let result = self
-                .client
-                .search(query, SearchType::Playlist, None, None, Some(10), None)
+            let response: SearchPlaylistsResponse = self
+                .api_get(
+                    "search",
+                    &[("q", query), ("type", "playlist"), ("limit", "10")],
+                )
                 .await?;
-            match result {
-                SearchResult::Playlists(page) => {
-                    Ok(page.items.into_iter().map(convert_playlist).collect())
-                }
-                _ => bail!("Spotify returned an unexpected playlist search result"),
-            }
+            Ok(response
+                .playlists
+                .items
+                .into_iter()
+                .flatten()
+                .map(convert_playlist)
+                .collect())
         })
         .await
     }
 
     pub async fn liked_tracks(&self) -> Result<Vec<Track>> {
         self.gated(async {
-            self.client
-                .current_user_saved_tracks(None)
-                .map_err(anyhow::Error::from)
-                .and_then(|saved| async move { convert_saved_track(saved) })
-                .try_filter_map(|track| async move { Ok(track) })
-                .try_collect()
-                .await
+            let saved: Vec<SavedTrackObject> =
+                self.paginate("me/tracks", &[("limit", "50")]).await?;
+            saved
+                .into_iter()
+                .filter_map(|saved| convert_saved_track(saved).transpose())
+                .collect::<Result<Vec<_>>>()
         })
         .await
     }
@@ -460,9 +644,9 @@ impl Spotify {
     /// detection before committing to a full walk.
     pub async fn liked_tracks_head(&self) -> Result<(Vec<Track>, u32)> {
         self.gated(async {
-            let page = self
-                .client
-                .current_user_saved_tracks_manual(None, Some(HEAD_PAGE_SIZE), Some(0))
+            let limit = HEAD_PAGE_SIZE.to_string();
+            let page: Page<SavedTrackObject> = self
+                .api_get("me/tracks", &[("limit", &limit), ("offset", "0")])
                 .await?;
             let total = page.total;
             let tracks = page
@@ -477,16 +661,10 @@ impl Spotify {
 
     pub async fn profile(&self) -> Result<UserProfile> {
         self.gated(async {
-            let profile = self.client.current_user().await?;
+            let profile: UserProfileResponse = self.api_get("me", &[]).await?;
             Ok(UserProfile {
-                display_name: profile
-                    .display_name
-                    .unwrap_or_else(|| profile.id.id().to_owned())
-                    .into(),
-                artwork_url: profile
-                    .images
-                    .and_then(|images| images.into_iter().next())
-                    .map(|image| image.url),
+                display_name: profile.display_name.unwrap_or(profile.id).into(),
+                artwork_url: profile.images.into_iter().next().map(|image| image.url),
             })
         })
         .await
@@ -494,12 +672,9 @@ impl Spotify {
 
     pub async fn playlists(&self) -> Result<Vec<Playlist>> {
         self.gated(async {
-            self.client
-                .current_user_playlists()
-                .map_err(anyhow::Error::from)
-                .map_ok(convert_playlist)
-                .try_collect()
-                .await
+            let items: Vec<PlaylistObject> =
+                self.paginate("me/playlists", &[("limit", "50")]).await?;
+            Ok(items.into_iter().map(convert_playlist).collect())
         })
         .await
     }
@@ -510,9 +685,9 @@ impl Spotify {
     /// in-playlist changes are visible without fetching any tracks.
     pub async fn playlists_head(&self) -> Result<(Vec<(Playlist, String)>, u32)> {
         self.gated(async {
-            let page = self
-                .client
-                .current_user_playlists_manual(Some(HEAD_PAGE_SIZE), Some(0))
+            let limit = HEAD_PAGE_SIZE.to_string();
+            let page: Page<PlaylistObject> = self
+                .api_get("me/playlists", &[("limit", &limit), ("offset", "0")])
                 .await?;
             let total = page.total;
             let playlists = page
@@ -529,26 +704,14 @@ impl Spotify {
     }
 
     pub async fn playlist_tracks(&self, source_id: &str) -> Result<Vec<Track>> {
-        let playlist_id = PlaylistId::from_id(source_id)?;
+        let playlist_id = validate_spotify_id(source_id, "playlist")?;
+        let path = format!("playlists/{playlist_id}/items");
         self.gated(async {
-            self.client
-                .playlist_items(playlist_id, None, None)
-                .map_err(anyhow::Error::from)
-                .and_then(|item| async move {
-                    if item.is_local {
-                        return Ok(None);
-                    }
-                    match item.item {
-                        Some(PlayableItem::Track(track)) if track.id.is_some() => {
-                            let track = convert_track(track)?;
-                            Ok(track.is_displayable().then_some(track))
-                        }
-                        _ => Ok(None),
-                    }
-                })
-                .try_filter_map(|track| async move { Ok(track) })
-                .try_collect()
-                .await
+            let items: Vec<PlaylistItemObject> = self.paginate(&path, &[("limit", "50")]).await?;
+            items
+                .into_iter()
+                .filter_map(|item| convert_playlist_item(item).transpose())
+                .collect::<Result<Vec<_>>>()
         })
         .await
         .map_err(playlist_tracks_error)
@@ -559,27 +722,25 @@ impl Spotify {
     }
 
     async fn artist_request(&self, source_id: &str) -> Result<(Artist, Vec<Track>, Vec<Album>)> {
-        let artist_id = ArtistId::from_id(source_id)?;
-        let artist = self
-            .client
-            .artist(artist_id.as_ref())
+        let artist_id = validate_spotify_id(source_id, "artist")?;
+        let artist: ArtistObject = self
+            .api_get(&format!("artists/{artist_id}"), &[])
             .await
             .context("could not load Spotify artist metadata")?;
-        let albums = self
-            .client
-            .artist_albums_manual(
-                artist_id.as_ref(),
-                [AlbumType::Album, AlbumType::Single, AlbumType::Compilation],
-                None,
-                // Spotify Development Mode rejects artist-album limits above 10.
-                Some(10),
-                None,
+        let albums: Page<SimplifiedAlbumObject> = self
+            .api_get(
+                &format!("artists/{artist_id}/albums"),
+                &[
+                    ("include_groups", "album,single,compilation"),
+                    // Spotify Development Mode rejects artist-album limits above 10.
+                    ("limit", "10"),
+                ],
             )
             .await
-            .context("could not load Spotify artist albums")?
-            .items;
+            .context("could not load Spotify artist albums")?;
         let mut artist = convert_artist(artist);
         let albums = albums
+            .items
             .into_iter()
             .filter_map(convert_simplified_album)
             .collect::<Vec<_>>();
@@ -588,7 +749,7 @@ impl Spotify {
         }
         let query = format!("artist:\"{}\"", artist.name.replace('"', ""));
         let tracks = self
-            .search_tracks(&query)
+            .search_tracks_request(&query)
             .await?
             .into_iter()
             .filter(|track| {
@@ -602,28 +763,23 @@ impl Spotify {
     }
 
     pub async fn album(&self, source_id: &str) -> Result<(Album, Vec<Track>)> {
-        let album_id = AlbumId::from_id(source_id)?;
-        self.gated(self.album_request(album_id)).await
+        self.gated(self.album_request(source_id)).await
     }
 
-    async fn album_request(&self, album_id: AlbumId<'_>) -> Result<(Album, Vec<Track>)> {
-        let album = self.client.album(album_id.as_ref(), None).await?;
-        let album_model = convert_full_album(&album);
-        let album_ref = album_ref_from_full(&album);
-        let initial_track_count = album.tracks.items.len();
-        let tracks = if initial_track_count == album.tracks.total as usize {
-            album.tracks.items
-        } else {
-            self.client
-                .album_track(album_id, None)
-                .map_err(anyhow::Error::from)
-                .try_collect()
-                .await?
-        };
+    async fn album_request(&self, source_id: &str) -> Result<(Album, Vec<Track>)> {
+        let album_id = validate_spotify_id(source_id, "album")?;
+        let album: AlbumResponse = self.api_get(&format!("albums/{album_id}"), &[]).await?;
+        let album_model = convert_album_response(&album);
+        let album_ref = album_ref_from_response(&album);
+        let tracks = self.collect_page(album.tracks).await?;
         let tracks = tracks
             .into_iter()
-            .map(|track| convert_simplified_track(track, album_ref.clone()))
-            .filter(|track| track.as_ref().is_ok_and(Track::is_displayable))
+            .filter(|track| track.id.is_some())
+            .filter_map(|track| {
+                convert_simplified_track(track, album_ref.clone())
+                    .map(|track| track.is_displayable().then_some(track))
+                    .transpose()
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok((album_model, tracks))
     }
@@ -642,33 +798,36 @@ impl Spotify {
     /// market so tracks that cannot play there are skipped. Spotify only
     /// reports playability when a market is given.
     pub async fn resolve_playable_track_uris(&self, uris: &[String]) -> Result<Vec<Track>> {
-        self.resolve_tracks(uris, Some(Market::FromToken)).await
+        self.resolve_tracks(uris, Some("from_token")).await
     }
 
-    async fn resolve_tracks(&self, uris: &[String], market: Option<Market>) -> Result<Vec<Track>> {
+    async fn resolve_tracks(&self, uris: &[String], market: Option<&str>) -> Result<Vec<Track>> {
         self.gated(async {
-            let ids: Vec<TrackId<'static>> = uris
+            let ids: Vec<&str> = uris
                 .iter()
-                .filter_map(|uri| TrackId::from_uri(uri).ok())
-                .map(TrackId::into_static)
+                .filter_map(|uri| track_id_from_uri(uri))
                 .collect();
             let mut tracks = Vec::with_capacity(ids.len());
+            let query: Vec<(&str, &str)> = market
+                .map(|market| vec![("market", market)])
+                .unwrap_or_default();
             'batches: for batch in ids.chunks(RESOLVE_CONCURRENCY) {
-                let lookups = batch.iter().map(|id| self.client.track(id.clone(), market));
+                let lookups = batch.iter().map(|id| {
+                    let path = format!("tracks/{id}");
+                    let query = &query;
+                    async move { self.api_get::<TrackObject>(&path, query).await }
+                });
                 for result in futures::future::join_all(lookups).await {
                     let track = match result {
                         Ok(track) => track,
-                        Err(error) => {
-                            let error = anyhow::Error::from(error);
-                            match classify_error(&error) {
-                                ErrorKind::RateLimited { retry_after } => {
-                                    self.gate.trip(retry_after);
-                                    break 'batches;
-                                }
-                                ErrorKind::AuthExpired => return Err(error),
-                                _ => continue,
+                        Err(error) => match classify_error(&error) {
+                            ErrorKind::RateLimited { retry_after } => {
+                                self.gate.trip(retry_after);
+                                break 'batches;
                             }
-                        }
+                            ErrorKind::AuthExpired => return Err(error),
+                            _ => continue,
+                        },
                     };
                     if track.is_local || track.is_playable == Some(false) || track.id.is_none() {
                         continue;
@@ -682,6 +841,65 @@ impl Spotify {
             Ok(tracks)
         })
         .await
+    }
+
+    async fn api_get<T: DeserializeOwned>(
+        &self,
+        path_or_url: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T> {
+        let access_token = self
+            .token
+            .lock()
+            .await
+            .as_ref()
+            .map(|token| token.access_token.clone())
+            .ok_or(NotAuthorized)?;
+        let url = resolve_api_url(path_or_url)?;
+        let mut request = self.http.get(&url).bearer_auth(access_token);
+        if !query.is_empty() {
+            request = request.query(query);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| SpotifyApiError::Transport(error.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let retry_after = parse_retry_after(response.headers());
+            let body = response.text().await.unwrap_or_default();
+            let detail = extract_spotify_error_message(&body);
+            return Err(SpotifyApiError::Status {
+                status: status.as_u16(),
+                retry_after,
+                detail,
+            }
+            .into());
+        }
+        let body = response
+            .text()
+            .await
+            .map_err(|error| SpotifyApiError::Transport(error.to_string()))?;
+        serde_json::from_str(&body).context("could not parse Spotify API response")
+    }
+
+    async fn paginate<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Vec<T>> {
+        let first_page: Page<T> = self.api_get(path, query).await?;
+        self.collect_page(first_page).await
+    }
+
+    async fn collect_page<T: DeserializeOwned>(&self, mut page: Page<T>) -> Result<Vec<T>> {
+        let mut items = Vec::with_capacity(page.total as usize);
+        items.append(&mut page.items);
+        while let Some(next_url) = page.next.filter(|url| !url.is_empty()) {
+            page = self.api_get(&next_url, &[]).await?;
+            items.append(&mut page.items);
+        }
+        Ok(items)
     }
 
     /// Runs one Web API request behind the rate-limit gate: fail fast while
@@ -706,44 +924,254 @@ impl Spotify {
 
     async fn refresh_if_needed(&self) -> Result<()> {
         let _refresh_guard = self.refresh_lock.lock().await;
-        let previous = self
-            .client
-            .token
-            .lock()
-            .await
-            .map_err(|_| anyhow!("could not lock Spotify token state"))?
-            .clone();
+        let previous = self.token.lock().await.clone();
         let Some(previous) = previous else {
             return Err(NotAuthorized.into());
         };
         if !previous.is_expired() {
             return Ok(());
         }
+        let Some(refresh_token) = previous.refresh_token.clone() else {
+            return Err(SpotifyApiError::InvalidToken.into());
+        };
 
-        let mut refreshed = timeout(TOKEN_REQUEST_TIMEOUT, self.client.refetch_token())
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("refresh_token", &refresh_token)
+            .append_pair("client_id", &self.client_id)
+            .finish();
+        let response = timeout(
+            TOKEN_REQUEST_TIMEOUT,
+            self.oauth_http
+                .post(TOKEN_URL)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(form)
+                .send(),
+        )
+        .await
+        .context("Spotify token refresh timed out")?
+        .map_err(|error| SpotifyApiError::Transport(error.to_string()))?;
+
+        let status = response.status();
+        let retry_after = parse_retry_after(response.headers());
+        let body = response
+            .text()
             .await
-            .context("Spotify token refresh timed out")??
-            .context("Spotify did not return a refreshed token")?;
-        if refreshed.refresh_token.is_none() {
-            refreshed.refresh_token = previous.refresh_token;
+            .map_err(|error| SpotifyApiError::Transport(error.to_string()))?;
+        if !status.is_success() {
+            return Err(classify_refresh_status(status.as_u16(), retry_after, &body));
         }
+
+        let refreshed = parse_refresh_token_body(&body, previous.refresh_token)?;
         let token_to_save = refreshed.clone();
         credential_worker::run(move || TokenVault::save(&token_to_save)).await?;
-        *self
-            .client
-            .token
-            .lock()
-            .await
-            .map_err(|_| anyhow!("could not lock Spotify token state"))? = Some(refreshed);
+        *self.token.lock().await = Some(refreshed);
         Ok(())
     }
 }
 
-fn convert_track(track: FullTrack) -> Result<Track> {
-    let id = track.id.context("Spotify track has no ID")?;
-    let source_id = id.id().to_owned();
-    let duration_ms = u32::try_from(track.duration.num_milliseconds())
-        .context("Spotify returned an invalid track duration")?;
+fn extract_spotify_error_message(body: &str) -> String {
+    #[derive(Deserialize)]
+    struct ErrorEnvelope {
+        error: ErrorBody,
+    }
+    #[derive(Deserialize)]
+    struct ErrorBody {
+        message: String,
+    }
+
+    serde_json::from_str::<ErrorEnvelope>(body)
+        .map(|envelope| envelope.error.message)
+        .unwrap_or_default()
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct Page<T> {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    items: Vec<T>,
+    #[serde(default)]
+    next: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    total: u32,
+}
+
+#[derive(Clone, Deserialize)]
+struct ImageObject {
+    url: String,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+}
+
+#[derive(Clone, Deserialize)]
+struct SimplifiedArtistObject {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ArtistObject {
+    id: String,
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    images: Vec<ImageObject>,
+}
+
+#[derive(Deserialize)]
+struct SimplifiedAlbumObject {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    artists: Vec<SimplifiedArtistObject>,
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    images: Vec<ImageObject>,
+}
+
+#[derive(Deserialize)]
+struct AlbumResponse {
+    id: String,
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    artists: Vec<SimplifiedArtistObject>,
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    images: Vec<ImageObject>,
+    tracks: Page<SimplifiedTrackObject>,
+}
+
+#[derive(Deserialize)]
+struct SimplifiedTrackObject {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    artists: Vec<SimplifiedArtistObject>,
+    duration_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct TrackObject {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    album: SimplifiedAlbumObject,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    artists: Vec<SimplifiedArtistObject>,
+    duration_ms: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    is_local: bool,
+    #[serde(default)]
+    is_playable: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    external_ids: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct SavedTrackObject {
+    track: TrackObject,
+}
+
+#[derive(Deserialize)]
+struct SearchTracksResponse {
+    tracks: Page<Option<TrackObject>>,
+}
+
+#[derive(Deserialize)]
+struct SearchPlaylistsResponse {
+    playlists: Page<Option<PlaylistObject>>,
+}
+
+#[derive(Deserialize)]
+struct UserProfileResponse {
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    images: Vec<ImageObject>,
+}
+
+#[derive(Default, Deserialize)]
+struct PlaylistOwner {
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct PlaylistItemsRef {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    total: u32,
+}
+
+#[derive(Deserialize)]
+struct PlaylistObject {
+    id: String,
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    owner: PlaylistOwner,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    snapshot_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    images: Vec<ImageObject>,
+    #[serde(default)]
+    items: Option<PlaylistItemsRef>,
+    #[serde(default)]
+    tracks: Option<PlaylistItemsRef>,
+}
+
+#[derive(Deserialize)]
+struct PlaylistItemObject {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    is_local: bool,
+    #[serde(default)]
+    item: Option<serde_json::Value>,
+    #[serde(default)]
+    track: Option<serde_json::Value>,
+}
+
+fn convert_saved_track(saved: SavedTrackObject) -> Result<Option<Track>> {
+    if saved.track.is_local || saved.track.id.is_none() {
+        return Ok(None);
+    }
+    convert_track(saved.track).map(|track| track.is_displayable().then_some(track))
+}
+
+fn convert_playlist_item(item: PlaylistItemObject) -> Result<Option<Track>> {
+    if item.is_local {
+        return Ok(None);
+    }
+    let Some(playable) = item.item.or(item.track) else {
+        return Ok(None);
+    };
+    if playable.get("type").and_then(serde_json::Value::as_str) != Some("track") {
+        return Ok(None);
+    }
+    let track: TrackObject =
+        serde_json::from_value(playable).context("could not parse Spotify playlist track")?;
+    if track.is_local || track.id.is_none() {
+        return Ok(None);
+    }
+    convert_track(track).map(|track| track.is_displayable().then_some(track))
+}
+
+fn convert_track(track: TrackObject) -> Result<Track> {
+    let source_id = track.id.context("Spotify track has no ID")?;
+    let duration_ms =
+        u32::try_from(track.duration_ms).context("Spotify returned an invalid track duration")?;
     let artists = track
         .artists
         .into_iter()
@@ -751,14 +1179,14 @@ fn convert_track(track: FullTrack) -> Result<Track> {
         .collect::<Vec<_>>();
     let album_ref = AlbumRef {
         name: track.album.name.into(),
-        source_id: track.album.id.as_ref().map(|id| id.id().to_owned()),
-        spotify_uri: track.album.id.as_ref().map(Id::uri),
+        spotify_uri: track.album.id.as_deref().map(|id| spotify_uri("album", id)),
+        source_id: track.album.id,
         artwork_url: artwork_url(&track.album.images),
     };
     Ok(Track {
         provider: Provider::Spotify,
+        spotify_uri: Some(spotify_uri("track", &source_id)),
         source_id,
-        spotify_uri: Some(id.uri()),
         isrc: track.external_ids.get("isrc").cloned(),
         title: track.name.into(),
         artist: joined_artist_names(&artists),
@@ -770,10 +1198,10 @@ fn convert_track(track: FullTrack) -> Result<Track> {
     })
 }
 
-fn convert_simplified_track(track: SimplifiedTrack, album: AlbumRef) -> Result<Track> {
-    let id = track.id.context("Spotify track has no ID")?;
-    let duration_ms = u32::try_from(track.duration.num_milliseconds())
-        .context("Spotify returned an invalid track duration")?;
+fn convert_simplified_track(track: SimplifiedTrackObject, album: AlbumRef) -> Result<Track> {
+    let source_id = track.id.context("Spotify track has no ID")?;
+    let duration_ms =
+        u32::try_from(track.duration_ms).context("Spotify returned an invalid track duration")?;
     let artists = track
         .artists
         .into_iter()
@@ -781,8 +1209,8 @@ fn convert_simplified_track(track: SimplifiedTrack, album: AlbumRef) -> Result<T
         .collect::<Vec<_>>();
     Ok(Track {
         provider: Provider::Spotify,
-        source_id: id.id().to_owned(),
-        spotify_uri: Some(id.uri()),
+        spotify_uri: Some(spotify_uri("track", &source_id)),
+        source_id,
         isrc: None,
         title: track.name.into(),
         artist: joined_artist_names(&artists),
@@ -803,33 +1231,31 @@ fn joined_artist_names(artists: &[ArtistRef]) -> SharedString {
         .into()
 }
 
-fn convert_artist_ref(artist: SimplifiedArtist) -> ArtistRef {
-    let (source_id, spotify_uri) = artist.id.map_or((None, None), |id| {
-        (Some(id.id().to_owned()), Some(id.uri()))
-    });
+fn convert_artist_ref(artist: SimplifiedArtistObject) -> ArtistRef {
+    let spotify_uri = artist.id.as_deref().map(|id| spotify_uri("artist", id));
     ArtistRef {
         name: artist.name.into(),
-        source_id,
+        source_id: artist.id,
         spotify_uri,
     }
 }
 
-fn convert_artist(artist: FullArtist) -> Artist {
+fn convert_artist(artist: ArtistObject) -> Artist {
     Artist {
         provider: Provider::Spotify,
-        source_id: artist.id.id().to_owned(),
-        spotify_uri: Some(artist.id.uri()),
+        spotify_uri: Some(spotify_uri("artist", &artist.id)),
+        source_id: artist.id,
         name: artist.name.into(),
         artwork_url: artwork_url(&artist.images),
     }
 }
 
-fn convert_simplified_album(album: SimplifiedAlbum) -> Option<Album> {
+fn convert_simplified_album(album: SimplifiedAlbumObject) -> Option<Album> {
     let id = album.id?;
     Some(Album {
         provider: Provider::Spotify,
-        source_id: id.id().to_owned(),
-        spotify_uri: Some(id.uri()),
+        spotify_uri: Some(spotify_uri("album", &id)),
+        source_id: id,
         name: album.name.into(),
         artists: album.artists.into_iter().map(convert_artist_ref).collect(),
         release_date: album.release_date,
@@ -838,11 +1264,11 @@ fn convert_simplified_album(album: SimplifiedAlbum) -> Option<Album> {
     })
 }
 
-fn convert_full_album(album: &FullAlbum) -> Album {
+fn convert_album_response(album: &AlbumResponse) -> Album {
     Album {
         provider: Provider::Spotify,
-        source_id: album.id.id().to_owned(),
-        spotify_uri: Some(album.id.uri()),
+        source_id: album.id.clone(),
+        spotify_uri: Some(spotify_uri("album", &album.id)),
         name: SharedString::from(&album.name),
         artists: album
             .artists
@@ -850,25 +1276,25 @@ fn convert_full_album(album: &FullAlbum) -> Album {
             .cloned()
             .map(convert_artist_ref)
             .collect(),
-        release_date: Some(album.release_date.clone()),
+        release_date: album.release_date.clone(),
         artwork_url: artwork_url(&album.images),
         track_count: Some(album.tracks.total),
     }
 }
 
-fn album_ref_from_full(album: &FullAlbum) -> AlbumRef {
+fn album_ref_from_response(album: &AlbumResponse) -> AlbumRef {
     AlbumRef {
         name: SharedString::from(&album.name),
-        source_id: Some(album.id.id().to_owned()),
-        spotify_uri: Some(album.id.uri()),
+        source_id: Some(album.id.clone()),
+        spotify_uri: Some(spotify_uri("album", &album.id)),
         artwork_url: artwork_url(&album.images),
     }
 }
 
-fn artwork_url(images: &[Image]) -> Option<String> {
+fn artwork_url(images: &[ImageObject]) -> Option<String> {
     const TARGET_ARTWORK_SIZE: u32 = 300;
 
-    let image_size = |image: &Image| image.width.or(image.height);
+    let image_size = |image: &ImageObject| image.width.or(image.height);
     images
         .iter()
         .filter_map(|image| image_size(image).map(|size| (image, size)))
@@ -886,16 +1312,17 @@ fn artwork_url(images: &[Image]) -> Option<String> {
         .map(|image| image.url.clone())
 }
 
-fn convert_playlist(playlist: SimplifiedPlaylist) -> Playlist {
+fn convert_playlist(playlist: PlaylistObject) -> Playlist {
+    let track_count = playlist.items.or(playlist.tracks).unwrap_or_default().total;
     Playlist {
         provider: Provider::Spotify,
-        source_id: playlist.id.id().to_owned(),
+        source_id: playlist.id,
         name: playlist.name.into(),
         owner: playlist
             .owner
             .display_name
             .map_or_else(|| SharedString::new_static("Spotify"), SharedString::from),
-        track_count: playlist.items.total,
+        track_count,
         artwork_url: artwork_url(&playlist.images),
     }
 }
@@ -939,27 +1366,28 @@ impl TokenVault {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientIdSource, Duration, ErrorKind, NotAuthorized, PlaylistNotAccessible, RateLimitGate,
-        anyhow, artwork_url, classify_error, playlist_tracks_error, resolve_configuration,
+        AlbumResponse, ClientIdSource, Duration, ErrorKind, ImageObject, NotAuthorized,
+        PlaylistItemObject, PlaylistNotAccessible, PlaylistObject, RateLimitGate, SpotifyApiError,
+        Token, album_ref_from_response, anyhow, artwork_url, classify_error,
+        classify_refresh_status, convert_album_response, convert_playlist, convert_playlist_item,
+        convert_simplified_track, extract_spotify_error_message, parse_refresh_token_body,
+        playlist_tracks_error, resolve_api_url, resolve_configuration, track_id_from_uri,
         valid_client_id,
     };
-    use rspotify::model::Image;
 
-    fn status_error(status: u16, retry_after: Option<&str>) -> anyhow::Error {
-        let mut builder = gpui_kit::http_client::http::Response::builder().status(status);
-        if let Some(seconds) = retry_after {
-            builder = builder.header("retry-after", seconds);
+    fn status_error(status: u16, retry_after: Option<u64>) -> anyhow::Error {
+        SpotifyApiError::Status {
+            status,
+            retry_after: retry_after.map(Duration::from_secs),
+            detail: String::new(),
         }
-        let response = oauth2_reqwest::Response::from(builder.body("").unwrap());
-        anyhow::Error::from(rspotify::ClientError::Http(Box::new(
-            rspotify::http::HttpError::StatusCode(response),
-        )))
+        .into()
     }
 
     #[test]
     fn rate_limited_carries_retry_after() {
         assert_eq!(
-            classify_error(&status_error(429, Some("7"))),
+            classify_error(&status_error(429, Some(7))),
             ErrorKind::RateLimited {
                 retry_after: Some(Duration::from_secs(7))
             }
@@ -977,7 +1405,7 @@ mod tests {
             ErrorKind::AuthExpired
         );
         assert_eq!(
-            classify_error(&anyhow::Error::from(rspotify::ClientError::InvalidToken)),
+            classify_error(&anyhow::Error::from(SpotifyApiError::InvalidToken)),
             ErrorKind::AuthExpired
         );
         // Context wrapping must not hide the classification.
@@ -991,6 +1419,12 @@ mod tests {
     fn server_failures_classify_as_transient() {
         assert_eq!(
             classify_error(&status_error(503, None)),
+            ErrorKind::Transient
+        );
+        assert_eq!(
+            classify_error(&anyhow::Error::from(SpotifyApiError::Transport(
+                "connection reset".to_owned()
+            ))),
             ErrorKind::Transient
         );
     }
@@ -1084,8 +1518,8 @@ mod tests {
         assert_eq!(super::fallback_cooldown(100), Duration::from_secs(60));
     }
 
-    fn image(size: Option<u32>, url: &str) -> Image {
-        Image {
+    fn image(size: Option<u32>, url: &str) -> ImageObject {
+        ImageObject {
             height: size,
             width: size,
             url: url.to_owned(),
@@ -1145,5 +1579,237 @@ mod tests {
         let images = [image(Some(64), "small"), image(Some(200), "medium")];
 
         assert_eq!(artwork_url(&images).as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn legacy_rspotify_token_deserializes_and_triggers_refresh() {
+        let legacy_json = r#"{
+            "access_token": "old-access",
+            "expires_in": 3600,
+            "expires_at": "2026-12-16T13:50:00Z",
+            "refresh_token": "saved-refresh",
+            "scope": "streaming user-library-read"
+        }"#;
+
+        let token: Token = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(token.access_token, "old-access");
+        assert_eq!(token.refresh_token.as_deref(), Some("saved-refresh"));
+        assert!(token.is_expired_at(1_700_000_000));
+    }
+
+    #[test]
+    fn track_uri_extraction_rejects_malformed_uris() {
+        assert_eq!(
+            track_id_from_uri("spotify:track:9z8y7x6w5v4u3t2s1r0q9p"),
+            Some("9z8y7x6w5v4u3t2s1r0q9p")
+        );
+        assert_eq!(track_id_from_uri("spotify:album:12345"), None);
+        assert_eq!(track_id_from_uri("spotify:track:../me"), None);
+        assert_eq!(track_id_from_uri("spotify:track:"), None);
+    }
+
+    #[test]
+    fn album_response_parses_without_deprecated_genres_field() {
+        let payload = r#"{
+            "album_type": "album",
+            "artists": [
+                {
+                    "id": "4a8K3n1X2b3c4d5e6f7g8h",
+                    "name": "Joan Soriano"
+                }
+            ],
+            "id": "1a2b3c4d5e6f7g8h9i0j1k",
+            "images": [
+                {"height": 640, "url": "https://i.scdn.co/image/large", "width": 640},
+                {"height": 300, "url": "https://i.scdn.co/image/target", "width": 300}
+            ],
+            "name": "El Duque de la Bachata",
+            "release_date": "2010-06-22",
+            "tracks": {
+                "items": [
+                    {
+                        "artists": [
+                            {
+                                "id": "4a8K3n1X2b3c4d5e6f7g8h",
+                                "name": "Joan Soriano"
+                            }
+                        ],
+                        "duration_ms": 215000,
+                        "id": "9z8y7x6w5v4u3t2s1r0q9p",
+                        "name": "Vocales de Amor"
+                    }
+                ],
+                "next": null,
+                "total": 1
+            }
+        }"#;
+
+        let response: AlbumResponse = serde_json::from_str(payload).unwrap();
+        let album = convert_album_response(&response);
+        let album_ref = album_ref_from_response(&response);
+        let track =
+            convert_simplified_track(response.tracks.items.into_iter().next().unwrap(), album_ref)
+                .unwrap();
+
+        assert_eq!(album.name.as_ref(), "El Duque de la Bachata");
+        assert_eq!(album.source_id, "1a2b3c4d5e6f7g8h9i0j1k");
+        assert_eq!(album.release_date.as_deref(), Some("2010-06-22"));
+        assert_eq!(
+            album.artwork_url.as_deref(),
+            Some("https://i.scdn.co/image/target")
+        );
+        assert_eq!(album.track_count, Some(1));
+        assert_eq!(track.title.as_ref(), "Vocales de Amor");
+        assert_eq!(track.artist.as_ref(), "Joan Soriano");
+        assert_eq!(track.album.as_ref(), "El Duque de la Bachata");
+    }
+
+    #[test]
+    fn playlist_accepts_both_items_and_legacy_tracks_fields() {
+        let modern: PlaylistObject = serde_json::from_str(
+            r#"{
+                "id": "pl1",
+                "name": "Modern",
+                "owner": {"display_name": "Ada"},
+                "snapshot_id": "snap-1",
+                "images": null,
+                "items": {"total": 12}
+            }"#,
+        )
+        .unwrap();
+        let legacy: PlaylistObject = serde_json::from_str(
+            r#"{
+                "id": "pl2",
+                "name": "Legacy",
+                "owner": {},
+                "snapshot_id": "snap-2",
+                "tracks": {"total": 4}
+            }"#,
+        )
+        .unwrap();
+
+        let modern = convert_playlist(modern);
+        assert_eq!(modern.track_count, 12);
+        assert_eq!(modern.owner.as_ref(), "Ada");
+        assert_eq!(modern.artwork_url, None);
+
+        let legacy = convert_playlist(legacy);
+        assert_eq!(legacy.track_count, 4);
+        assert_eq!(legacy.owner.as_ref(), "Spotify");
+    }
+
+    #[test]
+    fn playlist_items_parse_tracks_and_skip_episodes_and_local_files() {
+        let track_item: PlaylistItemObject = serde_json::from_str(
+            r#"{
+                "is_local": false,
+                "item": {
+                    "type": "track",
+                    "id": "9z8y7x6w5v4u3t2s1r0q9p",
+                    "name": "Vocales de Amor",
+                    "duration_ms": 215000,
+                    "album": {"id": "1a2b3c4d5e6f7g8h9i0j1k", "name": "El Duque"},
+                    "artists": [{"id": "4a8K3n1X2b3c4d5e6f7g8h", "name": "Joan Soriano"}]
+                }
+            }"#,
+        )
+        .unwrap();
+        let episode_item: PlaylistItemObject = serde_json::from_str(
+            r#"{
+                "is_local": false,
+                "item": {"type": "episode", "id": "ep1", "name": "Episode 1"}
+            }"#,
+        )
+        .unwrap();
+        let local_item: PlaylistItemObject = serde_json::from_str(
+            r#"{
+                "is_local": true,
+                "item": {"type": "track", "id": null, "name": "Local"}
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            convert_playlist_item(track_item)
+                .unwrap()
+                .unwrap()
+                .title
+                .as_ref(),
+            "Vocales de Amor"
+        );
+        assert!(convert_playlist_item(episode_item).unwrap().is_none());
+        assert!(convert_playlist_item(local_item).unwrap().is_none());
+    }
+
+    #[test]
+    fn token_expiry_respects_safety_margin() {
+        let token = Token {
+            access_token: "token".to_owned(),
+            expires_at_unix: Some(1_000),
+            refresh_token: None,
+        };
+        assert!(!token.is_expired_at(989));
+        assert!(token.is_expired_at(990));
+        assert!(token.is_expired_at(1_000));
+    }
+
+    #[test]
+    fn refresh_status_preserves_rate_limits_and_oauth_error_kinds() {
+        let rate_limited = classify_refresh_status(429, Some(Duration::from_secs(12)), "");
+        assert_eq!(
+            classify_error(&rate_limited),
+            ErrorKind::RateLimited {
+                retry_after: Some(Duration::from_secs(12))
+            }
+        );
+
+        let revoked = classify_refresh_status(
+            400,
+            None,
+            r#"{"error":"invalid_grant","error_description":"Refresh token revoked"}"#,
+        );
+        assert_eq!(classify_error(&revoked), ErrorKind::AuthExpired);
+
+        let transient = classify_refresh_status(
+            503,
+            None,
+            r#"{"error":"temporarily_unavailable","error_description":"Try again"}"#,
+        );
+        assert_eq!(classify_error(&transient), ErrorKind::Transient);
+    }
+
+    #[test]
+    fn parse_refresh_response_falls_back_to_previous_refresh_token() {
+        let refreshed = parse_refresh_token_body(
+            r#"{"access_token":"fresh","expires_in":3600}"#,
+            Some("keep-me".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(refreshed.access_token, "fresh");
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("keep-me"));
+        assert!(refreshed.expires_at_unix.is_some());
+    }
+
+    #[test]
+    fn api_url_resolution_rejects_external_and_plaintext_urls() {
+        assert_eq!(
+            resolve_api_url("albums/123").unwrap(),
+            "https://api.spotify.com/v1/albums/123"
+        );
+        assert_eq!(
+            resolve_api_url("https://api.spotify.com/v1/me/tracks?offset=50").unwrap(),
+            "https://api.spotify.com/v1/me/tracks?offset=50"
+        );
+        assert!(resolve_api_url("http://api.spotify.com/v1/me").is_err());
+        assert!(resolve_api_url("https://evil.example/v1/me").is_err());
+    }
+
+    #[test]
+    fn extracts_spotify_error_message_from_json_envelope() {
+        assert_eq!(
+            extract_spotify_error_message(r#"{"error":{"status":403,"message":"Forbidden"}}"#),
+            "Forbidden"
+        );
+        assert_eq!(extract_spotify_error_message("not json"), "");
     }
 }

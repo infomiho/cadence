@@ -20,7 +20,6 @@ raw-window-handle = "0.6"
 oauth2 = { version = "5.0", default-features = false, features = ["reqwest", "native-tls"] }
 oauth2-reqwest = { package = "reqwest", version = "0.12", default-features = false, features = ["native-tls"] }
 open = "5.3"
-rspotify = { version = "0.16.0", default-features = false, features = ["client-reqwest", "reqwest-native-tls"] }
 # gpui-kit's HTTP client is built on this reqwest fork; sharing it keeps one build.
 reqwest = { package = "gpui-pre-reqwest", version = "0.12.15", default-features = false, features = ["rustls-tls", "stream"] }
 ringbuf = "0.5"

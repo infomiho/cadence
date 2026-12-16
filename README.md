@@ -29,10 +29,10 @@
 
 ## Built With
 
-**Rust** + **GPUI** + **librespot** + **rspotify** + **SQLite** + **CPAL**
+**Rust** + **GPUI** + **librespot** + **SQLite** + **CPAL**
 
 GPUI renders the native GPU-accelerated interface, librespot handles playback
-through CPAL, rspotify connects to the Spotify Web API, and SQLite keeps local state.
+through CPAL, and SQLite keeps local state.
 
 ## Install
 
