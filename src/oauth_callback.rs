@@ -39,20 +39,28 @@ pub(crate) async fn receive_callback(
     timeout(AUTHORIZATION_TIMEOUT, async {
         loop {
             let (mut stream, _) = listener.accept().await?;
-            let Ok(Ok(target)) = timeout(REQUEST_TIMEOUT, read_request_target(&mut stream)).await
+            let Ok(Ok(Some(url))) = timeout(
+                REQUEST_TIMEOUT,
+                read_callback_url(&mut stream, expected_path),
+            )
+            .await
             else {
                 continue;
             };
-            let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
-                continue;
-            };
-            if url.path() == expected_path {
-                return Ok(OAuthCallback { stream, url });
-            }
+            return Ok(OAuthCallback { stream, url });
         }
     })
     .await
     .context("OAuth callback timed out")?
+}
+
+async fn read_callback_url(
+    reader: &mut (impl AsyncRead + Unpin),
+    expected_path: &str,
+) -> Result<Option<Url>> {
+    let target = read_request_target(reader).await?;
+    let url = Url::parse(&format!("http://127.0.0.1{target}"))?;
+    Ok((url.path() == expected_path).then_some(url))
 }
 
 async fn read_request_target(reader: &mut (impl AsyncRead + Unpin)) -> Result<String> {
@@ -98,39 +106,79 @@ async fn read_request_target(reader: &mut (impl AsyncRead + Unpin)) -> Result<St
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::VecDeque,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use tokio::io::ReadBuf;
+
     use super::*;
+
+    struct ChunkedReader {
+        chunks: VecDeque<Vec<u8>>,
+    }
+
+    impl ChunkedReader {
+        fn new(chunks: impl IntoIterator<Item = Vec<u8>>) -> Self {
+            Self {
+                chunks: chunks.into_iter().collect(),
+            }
+        }
+    }
+
+    impl AsyncRead for ChunkedReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let Some(front) = self.chunks.front_mut() else {
+                return Poll::Ready(Ok(()));
+            };
+            let count = front.len().min(buf.remaining());
+            buf.put_slice(&front[..count]);
+            if count == front.len() {
+                self.chunks.pop_front();
+            } else {
+                front.drain(..count);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
 
     #[tokio::test]
     async fn receives_fragmented_callback_requests() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let receiver = tokio::spawn(async move { receive_callback(&listener, "/callback").await });
-        let mut client = TcpStream::connect(address).await.unwrap();
-        client.write_all(b"GET /call").await.unwrap();
-        client
-            .write_all(b"back?code=secret HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .unwrap();
+        let mut reader = ChunkedReader::new([
+            b"GET /call".to_vec(),
+            b"back?code=secret HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+        ]);
 
-        let callback = receiver.await.unwrap().unwrap();
-        assert_eq!(callback.url().path(), "/callback");
-        assert_eq!(callback.url().query(), Some("code=secret"));
+        let url = read_callback_url(&mut reader, "/callback")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(url.path(), "/callback");
+        assert_eq!(url.query(), Some("code=secret"));
+    }
+
+    #[tokio::test]
+    async fn ignores_requests_for_other_paths() {
+        let mut reader = ChunkedReader::new([b"GET /favicon.ico HTTP/1.1\r\n\r\n".to_vec()]);
+
+        assert!(
+            read_callback_url(&mut reader, "/callback")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
     async fn rejects_oversized_callback_headers() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let client = tokio::spawn(async move {
-            let mut stream = TcpStream::connect(address).await.unwrap();
-            stream
-                .write_all(&vec![b'a'; MAX_HEADER_BYTES + 1])
-                .await
-                .unwrap();
-        });
-        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut reader = ChunkedReader::new([vec![b'a'; MAX_HEADER_BYTES + 1]]);
 
-        assert!(read_request_target(&mut stream).await.is_err());
-        client.await.unwrap();
+        assert!(read_request_target(&mut reader).await.is_err());
     }
 }
