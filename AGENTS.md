@@ -20,16 +20,16 @@ pixel against `tests/visual/baseline`. CI does not run it. Run it on demand when
 a change should leave the layout alone. Any change to a view's layout or pixels
 fails it by design, including changes that only alter an element's size.
 
-The baseline is captured on the CI platform, currently macOS 15. Native
-rasterization varies between macOS versions, so running it on a newer machine
-reports differences that are not regressions. Judge a change by *where* the
-pixels differ rather than by the pass or fail: an unintended layout shift moves
+The baseline is recorded locally, currently on macOS 27. Native rasterization
+varies between macOS versions, so a machine on another version reports
+differences that are not regressions. Judge a change by *where* the pixels
+differ rather than by the pass or fail: an unintended layout shift moves
 controls that the change should not have touched.
 
-To accept an intended visual change, capture on the CI platform rather than
-locally: run **Actions → Regenerate screenshots** on the branch, download the
-artifact, review the images, copy them over `tests/visual/baseline/*.png`, update
-`manifest.json` provenance, then commit. `tests/visual/README.md` has the detail.
+To accept an intended visual change, record over the baseline with
+`CADENCE_UI_BASELINE=tests/visual/baseline cargo test --test ui_rendering --locked -- --record`,
+review the changed images, update `manifest.json` provenance, then commit.
+`tests/visual/README.md` has the detail.
 
 ## Releases
 
