@@ -40,6 +40,7 @@ vergen = "=9.0.6"
 [dev-dependencies]
 gpui-kit = { version = "0.7.0", features = ["test-support"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+tokio = { version = "1.53", features = ["test-util"] }
 
 [[test]]
 name = "ui_rendering"

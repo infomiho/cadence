@@ -700,6 +700,27 @@ fn unavailable_live_track_keeps_the_queue_for_the_backend_to_advance() {
 }
 
 #[test]
+fn an_interrupted_track_waits_at_the_position_it_resumes_from() {
+    let mut fixture = Fixture::new(false);
+    fixture.player_event(BackendEvent::Playing {
+        spotify_uri: "spotify:track:track-0".into(),
+    });
+    assert_eq!(fixture.marked_played(), "track-0");
+    fixture.player_event(BackendEvent::TrackInterrupted {
+        spotify_uri: "spotify:track:track-0".into(),
+        position_ms: 3_000,
+    });
+    fixture.update(|_, cx| {
+        let player = services::AppServices::player(cx).read(cx);
+        assert!(!player.playing());
+        assert!(player.loading());
+        assert_eq!(player.anchor_ms(), 3_000);
+    });
+    assert_eq!(fixture.queued_source_ids(), ["track-1", "track-2"]);
+    fixture.no_commands();
+}
+
+#[test]
 fn history_is_recorded_once_the_track_plays_and_only_once() {
     let mut fixture = Fixture::new(false);
     fixture.player_event(BackendEvent::PlaybackContext {

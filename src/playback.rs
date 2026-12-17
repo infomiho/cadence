@@ -284,7 +284,7 @@ impl Playback {
         match &self.engine {
             Engine::Librespot { player, .. } => player.load(spotify_uri, playing, position_ms),
             #[cfg(test)]
-            Engine::Fake(fake) => fake.record(PlayerCall::Load {
+            Engine::Fake(fake) => fake.load(PlayerCall::Load {
                 spotify_uri: spotify_uri.to_string(),
                 playing,
                 position_ms,
@@ -385,6 +385,7 @@ pub(crate) enum PlayerCall {
 #[derive(Default)]
 pub(crate) struct FakePlayer {
     calls: std::sync::Mutex<Vec<PlayerCall>>,
+    play_request_id: std::sync::atomic::AtomicU64,
     subscribers: std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<PlayerEvent>>>,
 }
 
@@ -397,6 +398,12 @@ impl FakePlayer {
         }
     }
 
+    /// The request librespot would tag the latest load's events with.
+    pub(crate) fn play_request_id(&self) -> u64 {
+        self.play_request_id
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The commands received since the last call.
     pub(crate) fn take_calls(&self) -> Vec<PlayerCall> {
         std::mem::take(&mut self.calls.lock().unwrap())
@@ -404,6 +411,16 @@ impl FakePlayer {
 
     fn record(&self, call: PlayerCall) {
         self.calls.lock().unwrap().push(call);
+    }
+
+    /// Announces the load the way librespot does before acting on it.
+    fn load(&self, call: PlayerCall) {
+        self.record(call);
+        let play_request_id = self
+            .play_request_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.emit(PlayerEvent::PlayRequestIdChanged { play_request_id });
     }
 
     fn subscribe(&self) -> PlayerEventChannel {

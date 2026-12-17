@@ -414,13 +414,14 @@ impl Player {
                 self.loading = false;
                 self.restore = None;
             }
-            BackendEvent::QueueEnded => {
+            BackendEvent::QueueEnded { position_ms } => {
                 self.set_playback(false, cx);
                 self.loading = false;
                 // A full bar with an armed Play button would lie: Play
                 // starts this track over (or from wherever the seeker goes).
-                self.clock.reset(0, cx.background_executor().now());
-                self.saved_position_ms = 0;
+                self.clock
+                    .reset(position_ms, cx.background_executor().now());
+                self.saved_position_ms = position_ms;
             }
             BackendEvent::Playing { spotify_uri } => {
                 if self.restore.is_none() && self.live_track_matches(&spotify_uri) {
@@ -452,6 +453,18 @@ impl Player {
                 if self.restore.is_none() && self.live_track_matches(&spotify_uri) {
                     self.set_playback(false, cx);
                     self.loading = false;
+                }
+            }
+            BackendEvent::TrackInterrupted {
+                spotify_uri,
+                position_ms,
+            } => {
+                if self.restore.is_none() && self.live_track_matches(&spotify_uri) {
+                    self.set_playback(false, cx);
+                    self.loading = true;
+                    self.clock
+                        .reset(position_ms, cx.background_executor().now());
+                    self.saved_position_ms = position_ms;
                 }
             }
             BackendEvent::PositionChanged {

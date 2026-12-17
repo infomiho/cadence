@@ -29,6 +29,18 @@ const CATALOG_TIMEOUT_SECONDS: u64 = 30;
 const LIBRARY_TIMEOUT_SECONDS: u64 = 60;
 const COMMAND_CAPACITY: usize = 256;
 const CONTROL_CAPACITY: usize = 8;
+/// A stop this close to the track's length is the track finishing.
+const FINISH_TOLERANCE_MS: u32 = 5_000;
+/// Waits before each attempt to resume an interrupted track.
+const RESUME_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+/// Playback this far past the resume point means the track recovered.
+const RECOVERED_PROGRESS_MS: u32 = 5_000;
+const TRACK_STALLED: &str = "Playback stopped and could not be resumed. Press Play to try again.";
+const TRACK_UNPLAYABLE: &str = "Spotify cannot play this track";
 
 struct AuthorizationSuccess {
     playback: Option<PlaybackConnectionRequest>,
@@ -362,7 +374,11 @@ pub enum BackendEvent {
         playing: bool,
     },
     PlaybackSettled,
-    QueueEnded,
+    /// Nothing is left to play. The last track stays current, parked at
+    /// `position_ms`.
+    QueueEnded {
+        position_ms: u32,
+    },
     LibraryLoaded {
         generation: u64,
         liked_tracks: Vec<Track>,
@@ -424,6 +440,12 @@ pub enum BackendEvent {
     TrackFailed {
         spotify_uri: String,
         error: String,
+    },
+    /// The track stopped short of its end. The backend resumes it at
+    /// `position_ms` unless the listener acts first.
+    TrackInterrupted {
+        spotify_uri: String,
+        position_ms: u32,
     },
     RadioFailed {
         request_id: u64,
@@ -841,9 +863,9 @@ async fn start(
 
 async fn run(
     mut commands: Receiver<BackendCommand>,
-    mut controls: Receiver<BackendCommand>,
+    controls: Receiver<BackendCommand>,
     events: UnboundedSender<BackendEvent>,
-    mut volume: tokio::sync::watch::Receiver<f32>,
+    volume: tokio::sync::watch::Receiver<f32>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Option<StdSender<()>> {
     let startup = match start(&mut commands, &events, &mut shutdown).await {
@@ -854,9 +876,21 @@ async fn run(
     if let Err(acknowledged) = worker.boot(&mut commands, &mut shutdown).await {
         return acknowledged;
     }
+    serve(worker, commands, controls, volume, shutdown).await
+}
+
+/// Runs the booted worker until the app shuts down or its senders go away.
+async fn serve(
+    mut worker: Worker,
+    mut commands: Receiver<BackendCommand>,
+    mut controls: Receiver<BackendCommand>,
+    mut volume: tokio::sync::watch::Receiver<f32>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Option<StdSender<()>> {
     let mut playback_health = tokio::time::interval(std::time::Duration::from_secs(5));
     playback_health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let resume_at = worker.pending_resume();
         let command = tokio::select! {
             command = controls.recv() => command?,
             command = commands.recv() => command?,
@@ -908,6 +942,10 @@ async fn run(
                 }
                 continue;
             }
+            () = sleep_until_due(resume_at) => {
+                worker.resume_interrupted_track();
+                continue;
+            }
         };
         if let Some(acknowledged) = worker.handle_command(command, &mut shutdown).await {
             return Some(acknowledged);
@@ -938,6 +976,10 @@ struct Worker {
     session: SessionTasks,
     report_sender: UnboundedSender<PlayerReport>,
     reports: UnboundedReceiver<PlayerReport>,
+    /// Whether the listener last asked for music or for silence. The
+    /// interface reads paused while an interrupted track waits, so this,
+    /// not the interface, decides how the track comes back.
+    wants_playing: bool,
 }
 
 impl Worker {
@@ -960,6 +1002,7 @@ impl Worker {
             session: SessionTasks::default(),
             report_sender,
             reports,
+            wants_playing: false,
         }
     }
 
@@ -1042,6 +1085,9 @@ impl Worker {
         {
             send_error(&self.events, "Spotify logout is still finishing");
             return None;
+        }
+        if overrides_track_recovery(&command) {
+            self.queue.state.cancel_resume();
         }
         let result = match command {
             BackendCommand::ResetSpotifyConfiguration { generation } => {
@@ -1141,29 +1187,216 @@ impl Worker {
         }
     }
 
-    /// Advances the queue once the player stopped the track it is playing.
+    /// Follows the current track's position, and decides what follows once
+    /// the player stops it: the next track after a natural finish, the same
+    /// track resumed after an interruption.
     async fn handle_player_report(&mut self, report: PlayerReport) {
-        if !self.is_about_current_track(&report) {
-            return;
-        }
         match report.event {
-            // librespot parks on a track it cannot open rather than
-            // skipping it, so move on the way a finished track does and
-            // keep the queue the backend still holds.
-            TrackEvent::Ended | TrackEvent::Unavailable => {
-                if let Err(error) = self.next_track().await {
-                    self.report_error(error);
-                }
+            _ if report.session != self.connection.session => {}
+            TrackEvent::RequestStarted => self.connection.start_request(report.play_request_id),
+            _ if !self.is_about_current_track(&report) => {}
+            TrackEvent::Duration { duration_ms, .. } => {
+                self.queue.decoded_duration_ms = Some(duration_ms);
+            }
+            TrackEvent::Position {
+                spotify_uri,
+                position_ms,
+                advancing,
+            } => self.note_playhead(spotify_uri, position_ms, advancing),
+            // A track already stopped only moves on through a fresh load,
+            // so a repeated stop changes nothing.
+            TrackEvent::Ended { .. } | TrackEvent::Unavailable { .. }
+                if self.queue.state.is_parked() => {}
+            TrackEvent::Ended { spotify_uri } if self.current_track_finished() => {
+                self.finish_track(spotify_uri).await;
+            }
+            // librespot reports a download or decryption timeout the same
+            // way as a finished or unplayable track, so a stop before the
+            // end is resumed rather than trusted.
+            TrackEvent::Ended { spotify_uri } | TrackEvent::Unavailable { spotify_uri } => {
+                self.interrupt_track(spotify_uri).await;
             }
         }
     }
 
-    /// Reports from an earlier session, or seen before a reconnect has put
-    /// the listener's position back, say nothing about the queue.
+    /// `advancing` marks a report librespot only sends while it decodes, which
+    /// is what proves the track is producing audio.
+    fn note_playhead(&mut self, spotify_uri: String, position_ms: u32, advancing: bool) {
+        self.queue.playhead_ms = position_ms;
+        if !advancing {
+            return;
+        }
+        self.queue.has_played = true;
+        match self.queue.state {
+            TrackState::Resumed { from_ms, .. }
+                if position_ms >= from_ms.saturating_add(RECOVERED_PROGRESS_MS) =>
+            {
+                self.queue.state = TrackState::Live;
+            }
+            // librespot keeps retrying a stalled read after reporting it as
+            // EndOfTrack, and the read can succeed on its own.
+            TrackState::Interrupted { .. } => {
+                log::info!("playback: interrupted track recovered at {position_ms} ms");
+                self.queue.state = TrackState::Live;
+                let _ = self.events.send(BackendEvent::Playing { spotify_uri });
+            }
+            _ => {}
+        }
+    }
+
+    /// True when the playhead reached the end of the current track, or the
+    /// track's length is unknown and only librespot can tell.
+    fn current_track_finished(&self) -> bool {
+        let Some(track) = self.queue.current_track() else {
+            return true;
+        };
+        let duration_ms = self.queue.decoded_duration_ms.unwrap_or(track.duration_ms);
+        self.queue.playhead_ms.saturating_add(FINISH_TOLERANCE_MS) >= duration_ms
+    }
+
+    async fn finish_track(&mut self, spotify_uri: String) {
+        let _ = self.events.send(BackendEvent::EndOfTrack { spotify_uri });
+        if let Err(error) = self.next_track().await {
+            self.report_error(error);
+        }
+    }
+
+    /// Parks the track where it stopped. While the listener wants music a
+    /// resume is scheduled there, until every attempt has failed. Otherwise
+    /// it waits for Play.
+    async fn interrupt_track(&mut self, spotify_uri: String) {
+        let attempts = self.queue.state.resume_attempts();
+        let position_ms = self.queue.playhead_ms;
+        self.park_at(position_ms).await;
+        if !self.wants_playing {
+            self.queue.state = TrackState::Interrupted {
+                attempts,
+                resume_at: None,
+            };
+            return;
+        }
+        let Some(delay) = RESUME_DELAYS.get(attempts) else {
+            self.give_up_on_track(spotify_uri).await;
+            return;
+        };
+        log::warn!(
+            "playback: track stopped at {position_ms} ms, resuming in {} s",
+            delay.as_secs()
+        );
+        self.queue.state = TrackState::Interrupted {
+            attempts: attempts + 1,
+            resume_at: Some(tokio::time::Instant::now() + *delay),
+        };
+        let _ = self.events.send(BackendEvent::TrackInterrupted {
+            spotify_uri,
+            position_ms,
+        });
+    }
+
+    /// Keeps `position_ms` as where Play and the next launch pick up.
+    async fn park_at(&mut self, position_ms: u32) {
+        if position_ms == self.queue.position_ms {
+            return;
+        }
+        self.queue.position_ms = position_ms;
+        if let Err(error) = self.store.update_playback_position(position_ms).await {
+            send_error(&self.events, error);
+        }
+    }
+
+    /// A track that played before it stalled stays current, paused where it
+    /// stopped, since skipping would only walk the queue through the outage.
+    /// One that never produced audio is skipped as unplayable.
+    async fn give_up_on_track(&mut self, spotify_uri: String) {
+        self.wants_playing = false;
+        if self.queue.has_played {
+            log::warn!("playback: track could not be resumed, holding it");
+            self.queue.state = TrackState::Interrupted {
+                attempts: 0,
+                resume_at: None,
+            };
+            let _ = self.events.send(BackendEvent::TrackFailed {
+                spotify_uri,
+                error: TRACK_STALLED.to_owned(),
+            });
+            return;
+        }
+        log::warn!("playback: track never started, skipping it");
+        let _ = self.events.send(BackendEvent::TrackFailed {
+            spotify_uri,
+            error: TRACK_UNPLAYABLE.to_owned(),
+        });
+        // librespot parks on a track it cannot open rather than
+        // skipping it, so move on the way a finished track does and
+        // keep the queue the backend still holds.
+        if let Err(error) = self.advance_queue(self.queue.position_ms).await {
+            self.report_error(error);
+        }
+    }
+
+    /// When the scheduled resume is due, unless a reconnect is about to
+    /// restore the track itself.
+    fn pending_resume(&self) -> Option<tokio::time::Instant> {
+        if self.connection.awaiting_restore || self.connection.player.is_none() {
+            return None;
+        }
+        self.queue.state.resume_at()
+    }
+
+    fn resume_interrupted_track(&mut self) {
+        let TrackState::Interrupted {
+            attempts,
+            resume_at: Some(_),
+        } = self.queue.state
+        else {
+            return;
+        };
+        let position_ms = self.queue.position_ms;
+        log::info!("playback: resuming the interrupted track at {position_ms} ms");
+        match self.reload_current_track(position_ms, true) {
+            Ok(()) => {
+                self.queue.state = TrackState::Resumed {
+                    attempts,
+                    from_ms: position_ms,
+                };
+            }
+            Err(error) => {
+                self.queue.state = TrackState::Interrupted {
+                    attempts,
+                    resume_at: None,
+                };
+                let _ = self.events.send(BackendEvent::PlaybackSettled);
+                self.report_error(error);
+            }
+        }
+    }
+
+    /// Loads the current track afresh at `position_ms`, which also leaves
+    /// any parked state behind.
+    fn reload_current_track(&mut self, position_ms: u32, playing: bool) -> Result<()> {
+        restore_context_track(
+            &mut self.connection,
+            &self.queue.tracks,
+            self.queue.index,
+            position_ms,
+            playing,
+            &self.events,
+        )?;
+        // The restore performed a fresh load; the ended special-casing must
+        // not survive it, or seeks would be swallowed against a live player.
+        self.queue.state = TrackState::Live;
+        self.queue.playhead_ms = position_ms;
+        self.wants_playing = playing;
+        Ok(())
+    }
+
+    /// Reports from an earlier session or an earlier load, or seen before a
+    /// reconnect has put the listener's position back, say nothing about the
+    /// queue.
     fn is_about_current_track(&self, report: &PlayerReport) -> bool {
-        report.session == self.connection.session
+        self.connection.is_current_request(report.play_request_id)
             && !self.connection.awaiting_restore
-            && self.queue.current_spotify_uri() == Some(report.spotify_uri.as_str())
+            && self.queue.current_spotify_uri() == report.event.spotify_uri()
     }
 
     async fn reset_spotify_configuration(&mut self, generation: u64) -> Result<()> {
@@ -1359,7 +1592,7 @@ impl Worker {
             .get(index)
             .and_then(|track| track.spotify_uri.clone())
             .unwrap_or_default();
-        match load_context_track(&self.connection.player, &tracks, index, &self.events).await {
+        match load_context_track(&mut self.connection, &tracks, index, &self.events).await {
             Ok(()) => {
                 self.queue.tracks = tracks;
                 self.commit_loaded_queue(index).await;
@@ -1400,14 +1633,8 @@ impl Worker {
 
     async fn restore_playback(&mut self, position_ms: u32, playing: bool) -> Result<()> {
         self.connection.awaiting_restore = false;
-        let result = restore_context_track(
-            &self.connection.player,
-            &self.queue.tracks,
-            self.queue.index,
-            position_ms,
-            playing,
-            &self.events,
-        );
+        let playing = playing || self.wants_playing;
+        let result = self.reload_current_track(position_ms, playing);
         if result.is_err() {
             let _ = self.events.send(BackendEvent::PlaybackSettled);
             return result;
@@ -1416,9 +1643,6 @@ impl Worker {
             position_ms,
             playing,
         });
-        // The restore performed a fresh load; the ended special-casing must
-        // not survive it, or seeks would be swallowed against a live player.
-        self.queue.ended = false;
         self.queue.position_ms = position_ms;
         if let Err(error) = self.store.update_playback_position(position_ms).await {
             send_error(&self.events, error);
@@ -1448,20 +1672,12 @@ impl Worker {
     }
 
     fn resume(&mut self) -> Result<()> {
-        if self.queue.ended {
+        if self.queue.state.is_parked() {
             // play() is a no-op in librespot's EndOfTrack state: reload the
             // current track at the seeker's position instead.
-            let result = restore_context_track(
-                &self.connection.player,
-                &self.queue.tracks,
-                self.queue.index,
-                self.queue.position_ms,
-                true,
-                &self.events,
-            );
+            let result = self.reload_current_track(self.queue.position_ms, true);
             match &result {
                 Ok(()) => {
-                    self.queue.ended = false;
                     // Replaying the still-last track re-arms the prefetch a
                     // failed earlier fetch may have left unarmed.
                     self.maybe_prefetch_autoplay();
@@ -1476,12 +1692,14 @@ impl Worker {
         if result.is_err() {
             let _ = self.events.send(BackendEvent::PlaybackSettled);
         } else {
+            self.wants_playing = true;
             self.maybe_prefetch_autoplay();
         }
         result
     }
 
-    fn pause(&self) -> Result<()> {
+    fn pause(&mut self) -> Result<()> {
+        self.wants_playing = false;
         let result = self.connected_player().map(|player| player.pause());
         if result.is_err() {
             let _ = self.events.send(BackendEvent::PlaybackSettled);
@@ -1490,28 +1708,44 @@ impl Worker {
     }
 
     async fn next_track(&mut self) -> Result<()> {
+        self.advance_queue(0).await
+    }
+
+    /// Loads the queue's next track. With nothing left it parks on the last
+    /// one at `parked_position_ms`.
+    async fn advance_queue(&mut self, parked_position_ms: u32) -> Result<()> {
         self.radio.cancel(&self.events);
         let Some(current) = self.queue.index else {
-            let _ = self.events.send(BackendEvent::QueueEnded);
+            let _ = self
+                .events
+                .send(BackendEvent::QueueEnded { position_ms: 0 });
             return Ok(());
         };
         let next = current
             .checked_add(1)
             .filter(|index| *index < self.queue.tracks.len());
         let Some(index) = next else {
-            // Nothing left to play: keep the last track current, but rewind
-            // the seeker so Play visibly means "from the start". Skipping
+            // Nothing left to play: keep the last track current, parked at
+            // `parked_position_ms`. After a finish or a Next that is 0, which
+            // rewinds the seeker so Play visibly means "from the start". Skipping
             // forward mid-song lands here too, so silence the player rather
             // than showing a stopped UI over audio that keeps going.
             if let Ok(player) = self.connected_player() {
                 player.stop();
             }
-            self.queue.ended = true;
-            self.queue.position_ms = 0;
-            if let Err(error) = self.store.update_playback_position(0).await {
+            self.queue.state = TrackState::Ended;
+            self.wants_playing = false;
+            self.queue.position_ms = parked_position_ms;
+            if let Err(error) = self
+                .store
+                .update_playback_position(parked_position_ms)
+                .await
+            {
                 send_error(&self.events, error);
             }
-            let _ = self.events.send(BackendEvent::QueueEnded);
+            let _ = self.events.send(BackendEvent::QueueEnded {
+                position_ms: parked_position_ms,
+            });
             // Late fallback: if the song outran the autoplay prefetch (or
             // none ran), this fetch resumes playback on arrival.
             self.maybe_prefetch_autoplay();
@@ -1525,10 +1759,17 @@ impl Worker {
         if let Some(index) = self.queue.index.and_then(|index| index.checked_sub(1)) {
             return self.load_queue_track(index).await;
         }
-        let result = self.connected_player().map(|player| player.seek(0));
+        let result = if self.queue.state.is_parked() && self.wants_playing {
+            // seek() cannot reach a parked track, so it restarts with a
+            // fresh load.
+            self.reload_current_track(0, true)
+        } else {
+            self.connected_player().map(|player| player.seek(0))
+        };
         let _ = self.events.send(BackendEvent::PlaybackSettled);
         if result.is_ok() {
             self.queue.position_ms = 0;
+            self.queue.playhead_ms = 0;
             if let Err(error) = self.store.update_playback_position(0).await {
                 send_error(&self.events, error);
             }
@@ -1539,7 +1780,7 @@ impl Worker {
     /// Loads the queue entry at `index` and persists it as the playing track.
     async fn load_queue_track(&mut self, index: usize) -> Result<()> {
         let result = load_context_track(
-            &self.connection.player,
+            &mut self.connection,
             &self.queue.tracks,
             index,
             &self.events,
@@ -1558,9 +1799,8 @@ impl Worker {
     /// and an armed autoplay prefetch when the track is the queue's last.
     async fn commit_loaded_queue(&mut self, index: usize) {
         self.connection.awaiting_restore = false;
-        self.queue.index = Some(index);
-        self.queue.position_ms = 0;
-        self.queue.ended = false;
+        self.queue.load_track(index);
+        self.wants_playing = true;
         if let Err(error) = self
             .store
             .set_playback_state(self.queue.tracks.clone(), index, 0)
@@ -1574,11 +1814,12 @@ impl Worker {
     async fn seek(&mut self, position_ms: u32) -> Result<()> {
         // While ended, seek() would be a no-op too; remember the position for
         // the reload that Resume performs.
-        if !self.queue.ended {
+        if !self.queue.state.is_parked() {
             self.connected_player()
                 .map(|player| player.seek(position_ms))?;
         }
         self.queue.position_ms = position_ms;
+        self.queue.playhead_ms = position_ms;
         if let Err(error) = self.store.update_playback_position(position_ms).await {
             send_error(&self.events, error);
         }
@@ -1629,14 +1870,20 @@ impl Worker {
                     }
                 } else if self.connection.connect_restoring {
                     let _ = self.events.send(BackendEvent::PlaybackReconnected);
-                } else if let Err(error) = restore_saved_playback(
-                    &self.connection.player,
-                    &self.queue.tracks,
-                    self.queue.index,
-                    self.queue.position_ms,
-                    &self.events,
-                ) {
-                    send_error(&self.events, error);
+                } else {
+                    // A fresh session starts the saved track paused, which
+                    // supersedes any resume the old session had scheduled.
+                    self.queue.restart_current(self.queue.position_ms);
+                    self.wants_playing = false;
+                    if let Err(error) = restore_saved_playback(
+                        &mut self.connection,
+                        &self.queue.tracks,
+                        self.queue.index,
+                        self.queue.position_ms,
+                        &self.events,
+                    ) {
+                        send_error(&self.events, error);
+                    }
                 }
             }
             Some(Ok(Err(error))) => match error.downcast_ref::<PlaybackSignInRequired>() {
@@ -1744,7 +1991,7 @@ impl Worker {
         self.radio.request_id = None;
         match radio {
             Some(Ok((request_id, Ok(tracks)))) => {
-                match load_context_track(&self.connection.player, &tracks, 0, &self.events).await {
+                match load_context_track(&mut self.connection, &tracks, 0, &self.events).await {
                     Ok(()) => {
                         self.queue.tracks = tracks;
                         self.commit_loaded_queue(0).await;
@@ -1848,7 +2095,8 @@ impl Worker {
         self.queue.tracks.clear();
         self.queue.index = None;
         // A fresh session must not inherit the ended special-casing.
-        self.queue.ended = false;
+        self.queue.restart_current(0);
+        self.wants_playing = false;
     }
 
     /// Starts a radio prefetch when the playing track is the queue's last,
@@ -1962,7 +2210,7 @@ impl Worker {
         }
         let mut updated = self.queue.tracks.clone();
         updated.extend(additions);
-        let ended = self.queue.ended;
+        let ended = matches!(self.queue.state, TrackState::Ended);
         if let Err(error) = self.replace_queue(updated, index).await {
             send_error(&self.events, error);
             return;
@@ -2014,10 +2262,14 @@ struct PlayQueue {
     tracks: Vec<Track>,
     index: Option<usize>,
     position_ms: u32,
-    /// The last track finished with nothing after it. librespot sits in
-    /// EndOfTrack, where play() and seek() are no-ops; only a fresh load
-    /// leaves it, so Resume and Seek take different paths while this is set.
-    ended: bool,
+    /// Where the player last reported the current track. Fresher than
+    /// `position_ms`, which follows the listener's periodic saves.
+    playhead_ms: u32,
+    /// The current track's length as librespot decoded it, once known.
+    decoded_duration_ms: Option<u32>,
+    /// The current track produced audio since it became current.
+    has_played: bool,
+    state: TrackState,
 }
 
 impl PlayQueue {
@@ -2027,17 +2279,100 @@ impl PlayQueue {
                 tracks: snapshot.tracks,
                 index: Some(snapshot.index),
                 position_ms: snapshot.position_ms,
-                ended: false,
+                playhead_ms: snapshot.position_ms,
+                ..Self::default()
             },
             None => Self::default(),
         }
     }
 
+    /// Makes the entry at `index` current, freshly loaded from its start.
+    fn load_track(&mut self, index: usize) {
+        self.index = Some(index);
+        self.position_ms = 0;
+        self.decoded_duration_ms = None;
+        self.restart_current(0);
+    }
+
+    /// Forgets how the current track got where it is, for a fresh load of it.
+    fn restart_current(&mut self, position_ms: u32) {
+        self.playhead_ms = position_ms;
+        self.has_played = false;
+        self.state = TrackState::Live;
+    }
+
+    fn current_track(&self) -> Option<&Track> {
+        self.index.and_then(|index| self.tracks.get(index))
+    }
+
     fn current_spotify_uri(&self) -> Option<&str> {
-        self.index
-            .and_then(|index| self.tracks.get(index))
+        self.current_track()
             .and_then(|track| track.spotify_uri.as_deref())
     }
+}
+
+/// How the player holds the current track.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum TrackState {
+    /// The player has the track, and play() and seek() reach it.
+    #[default]
+    Live,
+    /// Live again after a scheduled resume. A stop still counts against
+    /// `attempts` until the track has played on from `from_ms` for a while.
+    Resumed { attempts: usize, from_ms: u32 },
+    /// The last track finished with nothing after it. librespot sits in
+    /// EndOfTrack, where play() and seek() are no-ops; only a fresh load
+    /// leaves it, so Resume and Seek take different paths while this is set.
+    Ended,
+    /// The track stopped short of its end. librespot either gave up on it or
+    /// keeps retrying a stalled read, so only a fresh load at the queue's
+    /// position is trusted to bring it back: the resume due at `resume_at`,
+    /// or Play.
+    Interrupted {
+        attempts: usize,
+        resume_at: Option<tokio::time::Instant>,
+    },
+}
+
+impl TrackState {
+    /// True while only a fresh load can start the player again.
+    fn is_parked(self) -> bool {
+        matches!(self, Self::Ended | Self::Interrupted { .. })
+    }
+
+    /// Resume attempts already spent on the current stretch of trouble.
+    fn resume_attempts(self) -> usize {
+        match self {
+            Self::Resumed { attempts, .. } | Self::Interrupted { attempts, .. } => attempts,
+            Self::Live | Self::Ended => 0,
+        }
+    }
+
+    fn resume_at(self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Interrupted { resume_at, .. } => resume_at,
+            _ => None,
+        }
+    }
+
+    fn cancel_resume(&mut self) {
+        if let Self::Interrupted { resume_at, .. } = self {
+            *resume_at = None;
+        }
+    }
+}
+
+/// A listener's playback command replaces whatever resume was scheduled. A
+/// seek only moves where the resume picks up.
+fn overrides_track_recovery(command: &BackendCommand) -> bool {
+    matches!(
+        command,
+        BackendCommand::PlayContext { .. }
+            | BackendCommand::Resume
+            | BackendCommand::Pause
+            | BackendCommand::Next
+            | BackendCommand::Previous
+    )
 }
 
 /// The sign-in and sign-out flows, at most one of each in flight.
@@ -2307,6 +2642,11 @@ struct PlaybackConnection {
     /// The session dropped and the listener's position has not been put back
     /// yet. Track stops seen meanwhile belong to the reconnect, not the queue.
     awaiting_restore: bool,
+    /// Loads sent to the player that it has not started yet. Until it has,
+    /// every report still describes an earlier load.
+    loads_in_flight: usize,
+    /// The play request librespot is reporting on.
+    play_request_id: Option<u64>,
 }
 
 /// What a request to sign in to playback should do.
@@ -2380,8 +2720,33 @@ impl PlaybackConnection {
         reports: &UnboundedSender<PlayerReport>,
     ) {
         self.session += 1;
+        self.loads_in_flight = 0;
+        self.play_request_id = None;
         self.observer = Some(observe_playback(&player, events, reports, self.session));
         self.player = Some(player);
+    }
+
+    fn connected(&self) -> Result<&Playback> {
+        self.player
+            .as_ref()
+            .context("Spotify playback is not connected")
+    }
+
+    fn load(&mut self, spotify_uri: SpotifyUri, playing: bool, position_ms: u32) {
+        if let Some(player) = &self.player {
+            player.load(spotify_uri, playing, position_ms);
+            self.loads_in_flight += 1;
+        }
+    }
+
+    /// librespot announces each load it starts, in the order they were sent.
+    fn start_request(&mut self, play_request_id: u64) {
+        self.loads_in_flight = self.loads_in_flight.saturating_sub(1);
+        self.play_request_id = Some(play_request_id);
+    }
+
+    fn is_current_request(&self, play_request_id: u64) -> bool {
+        self.loads_in_flight == 0 && self.play_request_id == Some(play_request_id)
     }
 
     fn abort_attempts(&mut self) {
@@ -2487,6 +2852,15 @@ async fn run_with_timeout<T>(
         Ok(result) => result,
         // Keep `Elapsed` in the chain so the error classifies as transient.
         Err(elapsed) => Err(anyhow::Error::new(elapsed).context(format!("{operation} timed out"))),
+    }
+}
+
+/// Never resolves without a deadline, so a `select!` arm can wait on a timer
+/// that may not be set.
+async fn sleep_until_due(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -2716,17 +3090,93 @@ async fn logout_account(store: BlockingStore, spotify: Spotify) -> Result<()> {
     }
 }
 
-/// A track event the observer hands the worker, tagged with the session that
-/// produced it so a report still queued from a dropped session reads as stale.
+/// A track event the observer hands the worker, tagged with the session and
+/// play request that produced it so a report still queued from a dropped
+/// session or an earlier load reads as stale.
 struct PlayerReport {
     session: u64,
-    spotify_uri: String,
+    play_request_id: u64,
     event: TrackEvent,
 }
 
 enum TrackEvent {
-    Ended,
-    Unavailable,
+    /// librespot started on a load, and reports from here on describe it.
+    RequestStarted,
+    Duration {
+        spotify_uri: String,
+        duration_ms: u32,
+    },
+    /// `advancing` is set on the reports librespot only sends while decoding.
+    Position {
+        spotify_uri: String,
+        position_ms: u32,
+        advancing: bool,
+    },
+    Ended {
+        spotify_uri: String,
+    },
+    Unavailable {
+        spotify_uri: String,
+    },
+}
+
+impl TrackEvent {
+    fn from_player_event(event: &PlayerEvent) -> Option<Self> {
+        let position = |track_id: &SpotifyUri, position_ms: u32, advancing: bool| Self::Position {
+            spotify_uri: track_id.to_string(),
+            position_ms,
+            advancing,
+        };
+        Some(match event {
+            PlayerEvent::PlayRequestIdChanged { .. } => Self::RequestStarted,
+            PlayerEvent::TrackChanged { audio_item } => Self::Duration {
+                spotify_uri: audio_item.track_id.to_string(),
+                duration_ms: audio_item.duration_ms,
+            },
+            PlayerEvent::Playing {
+                track_id,
+                position_ms,
+                ..
+            }
+            | PlayerEvent::Paused {
+                track_id,
+                position_ms,
+                ..
+            }
+            | PlayerEvent::Seeked {
+                track_id,
+                position_ms,
+                ..
+            } => position(track_id, *position_ms, false),
+            PlayerEvent::PositionChanged {
+                track_id,
+                position_ms,
+                ..
+            }
+            | PlayerEvent::PositionCorrection {
+                track_id,
+                position_ms,
+                ..
+            } => position(track_id, *position_ms, true),
+            PlayerEvent::EndOfTrack { track_id, .. } => Self::Ended {
+                spotify_uri: track_id.to_string(),
+            },
+            PlayerEvent::Unavailable { track_id, .. } => Self::Unavailable {
+                spotify_uri: track_id.to_string(),
+            },
+            _ => return None,
+        })
+    }
+
+    fn spotify_uri(&self) -> Option<&str> {
+        match self {
+            Self::RequestStarted => None,
+            Self::Duration { spotify_uri, .. }
+            | Self::Position { spotify_uri, .. }
+            | Self::Ended { spotify_uri }
+            | Self::Unavailable { spotify_uri } => Some(spotify_uri),
+        }
+    }
 }
 
 fn observe_playback(
@@ -2738,15 +3188,24 @@ fn observe_playback(
     let mut player_events = player.events();
     let event_sender = events.clone();
     let report_sender = reports.clone();
-    let report = move |spotify_uri: String, event: TrackEvent| {
-        let _ = report_sender.send(PlayerReport {
-            session,
-            spotify_uri,
-            event,
-        });
-    };
     tokio::spawn(async move {
+        // librespot reports in order, so every event belongs to the latest
+        // request it announced.
+        let mut play_request_id = 0;
         while let Some(event) = player_events.recv().await {
+            if let PlayerEvent::PlayRequestIdChanged {
+                play_request_id: started,
+            } = event
+            {
+                play_request_id = started;
+            }
+            if let Some(track_event) = TrackEvent::from_player_event(&event) {
+                let _ = report_sender.send(PlayerReport {
+                    session,
+                    play_request_id,
+                    event: track_event,
+                });
+            }
             let event = match event {
                 PlayerEvent::Loading { track_id, .. } => Some(BackendEvent::Loading {
                     spotify_uri: track_id.to_string(),
@@ -2777,23 +3236,6 @@ fn observe_playback(
                         spotify_uri: track_id.to_string(),
                     })
                 }
-                PlayerEvent::EndOfTrack { track_id, .. } => {
-                    let spotify_uri = track_id.to_string();
-                    let _ = event_sender.send(BackendEvent::EndOfTrack {
-                        spotify_uri: spotify_uri.clone(),
-                    });
-                    report(spotify_uri, TrackEvent::Ended);
-                    None
-                }
-                PlayerEvent::Unavailable { track_id, .. } => {
-                    let spotify_uri = track_id.to_string();
-                    let _ = event_sender.send(BackendEvent::TrackFailed {
-                        spotify_uri: spotify_uri.clone(),
-                        error: "Spotify cannot play this track".to_owned(),
-                    });
-                    report(spotify_uri, TrackEvent::Unavailable);
-                    None
-                }
                 PlayerEvent::PositionChanged {
                     track_id,
                     position_ms,
@@ -2812,6 +3254,9 @@ fn observe_playback(
                     spotify_uri: track_id.to_string(),
                     position_ms,
                 }),
+                // EndOfTrack and Unavailable only reach the worker. The worker
+                // tells the interface how the track stopped once it has
+                // decided whether it finished.
                 _ => None,
             };
             if let Some(event) = event {
@@ -2822,7 +3267,7 @@ fn observe_playback(
 }
 
 async fn load_context_track(
-    playback: &Option<Playback>,
+    connection: &mut PlaybackConnection,
     tracks: &[Track],
     index: usize,
     events: &UnboundedSender<BackendEvent>,
@@ -2835,16 +3280,14 @@ async fn load_context_track(
         .as_deref()
         .context("track has no Spotify playback URI")?;
     let spotify_uri = SpotifyUri::from_uri(spotify_uri).context("invalid Spotify track URI")?;
-    let player = playback
-        .as_ref()
-        .context("Spotify playback is not connected")?;
+    connection.connected()?;
     send_playback_context(tracks, index, events);
-    player.load(spotify_uri, true, 0);
+    connection.load(spotify_uri, true, 0);
     Ok(())
 }
 
 fn restore_context_track(
-    playback: &Option<Playback>,
+    connection: &mut PlaybackConnection,
     tracks: &[Track],
     index: Option<usize>,
     position_ms: u32,
@@ -2860,16 +3303,14 @@ fn restore_context_track(
         .as_deref()
         .context("track has no Spotify playback URI")?;
     let spotify_uri = SpotifyUri::from_uri(spotify_uri).context("invalid Spotify track URI")?;
-    let player = playback
-        .as_ref()
-        .context("Spotify playback is not connected")?;
+    connection.connected()?;
     send_playback_context(tracks, index, events);
-    player.load(spotify_uri, playing, position_ms);
+    connection.load(spotify_uri, playing, position_ms);
     Ok(())
 }
 
 fn restore_saved_playback(
-    playback: &Option<Playback>,
+    connection: &mut PlaybackConnection,
     tracks: &[Track],
     index: Option<usize>,
     position_ms: u32,
@@ -2878,7 +3319,7 @@ fn restore_saved_playback(
     if index.is_none() {
         return Ok(());
     }
-    restore_context_track(playback, tracks, index, position_ms, false, events)
+    restore_context_track(connection, tracks, index, position_ms, false, events)
 }
 
 fn send_playback_context(tracks: &[Track], index: usize, events: &UnboundedSender<BackendEvent>) {
@@ -2948,13 +3389,15 @@ mod tests {
     use super::{
         Arc, AtomicU64, BackendCommand, BackendEvent, BlockingStore, PlaybackConnection,
         PlaybackSignInRequired, PlaybackSignInStep, PlayerReport, SharedFingerprint, Spotify,
-        Startup, TrackEvent, Worker, build_radio_context, favorite_needs_catalog_refresh,
-        playback_sign_in_step, send_command, spawn_library_load,
+        Startup, TRACK_STALLED, TRACK_UNPLAYABLE, TrackEvent, TrackState, Worker,
+        build_radio_context, favorite_needs_catalog_refresh, playback_sign_in_step, send_command,
+        serve, spawn_library_load,
     };
     use crate::model::{AlbumRef, ArtistRef, Provider, Track};
     use crate::playback::{FakePlayer, Playback, PlayerCall};
     use crate::storage::Store;
     use librespot::{core::SpotifyUri, playback::player::PlayerEvent};
+    use std::time::Duration;
 
     fn favorite() -> Track {
         Track {
@@ -3353,59 +3796,141 @@ mod tests {
         }
     }
 
+    type Events = tokio::sync::mpsc::UnboundedReceiver<BackendEvent>;
+
     /// A connected worker whose fake player has just started the first of `tracks`.
-    async fn worker_playing(
-        tracks: &[Track],
-    ) -> (
-        Worker,
-        Arc<FakePlayer>,
-        BlockingStore,
-        tokio::sync::mpsc::UnboundedReceiver<BackendEvent>,
-    ) {
-        let (mut worker, store, received) = signed_out_worker().await;
+    async fn worker_playing(tracks: &[Track]) -> (Worker, Arc<FakePlayer>, BlockingStore, Events) {
+        let (mut worker, store, mut received) = signed_out_worker().await;
         let (player, fake) = Playback::fake();
         worker
             .connection
             .adopt(player, &worker.events, &worker.report_sender);
         worker.play_context(tracks.to_vec(), 0).await.unwrap();
+        settle_reports(&mut worker).await;
         fake.take_calls();
+        drain(&mut received);
         (worker, fake, store, received)
     }
 
-    /// Hands the worker the next report its observer produced.
-    async fn deliver_report(worker: &mut Worker) {
-        let report = worker.reports.recv().await.unwrap();
-        worker.handle_player_report(report).await;
+    /// Hands the worker every report its observer has produced so far.
+    async fn settle_reports(worker: &mut Worker) {
+        loop {
+            tokio::task::yield_now().await;
+            let Ok(report) = worker.reports.try_recv() else {
+                return;
+            };
+            worker.handle_player_report(report).await;
+        }
     }
 
-    fn end_of(track: &Track) -> PlayerEvent {
+    /// Emits `event` from the fake player and lets the worker act on it.
+    async fn play_out(worker: &mut Worker, fake: &FakePlayer, event: PlayerEvent) {
+        fake.emit(event);
+        settle_reports(worker).await;
+    }
+
+    async fn command(worker: &mut Worker, command: BackendCommand) {
+        let (_, mut shutdown) = tokio::sync::watch::channel(false);
+        worker.handle_command(command, &mut shutdown).await;
+        settle_reports(worker).await;
+    }
+
+    /// Waits out the scheduled resume and runs it, returning how long it waited.
+    async fn run_scheduled_resume(worker: &mut Worker) -> Duration {
+        let due = worker.pending_resume().expect("a resume is scheduled");
+        let waited = due - tokio::time::Instant::now();
+        tokio::time::sleep_until(due).await;
+        worker.resume_interrupted_track();
+        settle_reports(worker).await;
+        waited
+    }
+
+    fn end_of(fake: &FakePlayer, track: &Track) -> PlayerEvent {
         PlayerEvent::EndOfTrack {
-            play_request_id: 1,
+            play_request_id: fake.play_request_id(),
             track_id: track_id(track),
         }
     }
 
-    fn unavailable(track: &Track) -> PlayerEvent {
+    fn unavailable(fake: &FakePlayer, track: &Track) -> PlayerEvent {
         PlayerEvent::Unavailable {
-            play_request_id: 1,
+            play_request_id: fake.play_request_id(),
             track_id: track_id(track),
         }
+    }
+
+    /// A periodic report, which librespot only sends while it decodes.
+    fn decoded_up_to(fake: &FakePlayer, track: &Track, position_ms: u32) -> PlayerEvent {
+        PlayerEvent::PositionChanged {
+            play_request_id: fake.play_request_id(),
+            track_id: track_id(track),
+            position_ms,
+        }
+    }
+
+    async fn saved_position(store: &BlockingStore) -> u32 {
+        store.playback_state().await.unwrap().unwrap().position_ms
+    }
+
+    fn drain(received: &mut Events) -> Vec<BackendEvent> {
+        std::iter::from_fn(|| received.try_recv().ok()).collect()
+    }
+
+    fn interrupted_at(events: &[BackendEvent]) -> Vec<u32> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                BackendEvent::TrackInterrupted { position_ms, .. } => Some(*position_ms),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn reports_a_stop(event: &BackendEvent) -> bool {
+        matches!(
+            event,
+            BackendEvent::EndOfTrack { .. }
+                | BackendEvent::QueueEnded { .. }
+                | BackendEvent::TrackFailed { .. }
+        )
+    }
+
+    fn failure_of(events: &[BackendEvent]) -> Option<&str> {
+        events.iter().find_map(|event| match event {
+            BackendEvent::TrackFailed { error, .. } => Some(error.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Plays the first track to 3 s, where the player stops it.
+    async fn interrupted_at_three_seconds(
+        tracks: &[Track],
+    ) -> (Worker, Arc<FakePlayer>, BlockingStore, Events) {
+        let (mut worker, fake, store, received) = worker_playing(tracks).await;
+        play_out(&mut worker, &fake, decoded_up_to(&fake, &tracks[0], 3_000)).await;
+        play_out(&mut worker, &fake, end_of(&fake, &tracks[0])).await;
+        (worker, fake, store, received)
     }
 
     #[tokio::test]
-    async fn a_stopped_track_advances_the_queue_in_the_backend() {
-        let tracks = [queue_track(1), queue_track(2), queue_track(3)];
-        let (mut worker, fake, _, _) = worker_playing(&tracks).await;
+    async fn a_finished_track_advances_the_queue_in_the_backend() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, mut received) = worker_playing(&tracks).await;
 
-        fake.emit(end_of(&tracks[0]));
-        deliver_report(&mut worker).await;
+        play_out(
+            &mut worker,
+            &fake,
+            decoded_up_to(&fake, &tracks[0], 178_600),
+        )
+        .await;
+        play_out(&mut worker, &fake, end_of(&fake, &tracks[0])).await;
+
         assert_eq!(fake.take_calls(), [loaded(&tracks[1], 0)]);
         assert_eq!(worker.queue.index, Some(1));
-
-        fake.emit(unavailable(&tracks[1]));
-        deliver_report(&mut worker).await;
-        assert_eq!(fake.take_calls(), [loaded(&tracks[2], 0)]);
-        assert_eq!(worker.queue.index, Some(2));
+        assert!(drain(&mut received).iter().any(|event| matches!(
+            event,
+            BackendEvent::EndOfTrack { spotify_uri } if *spotify_uri == uri_of(&tracks[0])
+        )));
     }
 
     #[tokio::test]
@@ -3413,11 +3938,11 @@ mod tests {
         let tracks = [queue_track(1), queue_track(2)];
         let (mut worker, fake, _, _) = worker_playing(&tracks).await;
 
-        fake.emit(end_of(&queue_track(9)));
-        deliver_report(&mut worker).await;
+        play_out(&mut worker, &fake, end_of(&fake, &queue_track(9))).await;
 
         assert_eq!(fake.take_calls(), []);
         assert_eq!(worker.queue.index, Some(0));
+        assert_eq!(worker.queue.state, TrackState::Live);
     }
 
     #[tokio::test]
@@ -3428,13 +3953,15 @@ mod tests {
         worker
             .handle_player_report(PlayerReport {
                 session: worker.connection.session - 1,
-                spotify_uri: uri_of(&tracks[0]),
-                event: TrackEvent::Ended,
+                play_request_id: fake.play_request_id(),
+                event: TrackEvent::Ended {
+                    spotify_uri: uri_of(&tracks[0]),
+                },
             })
             .await;
 
         assert_eq!(fake.take_calls(), []);
-        assert_eq!(worker.queue.index, Some(0));
+        assert_eq!(worker.queue.state, TrackState::Live);
     }
 
     #[tokio::test]
@@ -3443,11 +3970,338 @@ mod tests {
         let (mut worker, fake, _, _) = worker_playing(&tracks).await;
         worker.connection.awaiting_restore = true;
 
-        fake.emit(unavailable(&tracks[0]));
-        deliver_report(&mut worker).await;
+        play_out(&mut worker, &fake, unavailable(&fake, &tracks[0])).await;
+
+        assert_eq!(fake.take_calls(), []);
+        assert_eq!(worker.queue.state, TrackState::Live);
+    }
+
+    /// librespot reports a stalled download as EndOfTrack. It must not move
+    /// the queue, rewind it, or save position 0.
+    #[tokio::test(start_paused = true)]
+    async fn an_early_end_of_track_resumes_where_it_stopped_instead_of_skipping() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, store, mut received) = interrupted_at_three_seconds(&tracks).await;
 
         assert_eq!(fake.take_calls(), []);
         assert_eq!(worker.queue.index, Some(0));
+        assert_eq!(saved_position(&store).await, 3_000);
+        let events = drain(&mut received);
+        assert_eq!(interrupted_at(&events), [3_000]);
+        assert!(!events.iter().any(reports_a_stop), "{events:?}");
+
+        assert_eq!(
+            run_scheduled_resume(&mut worker).await,
+            Duration::from_secs(1)
+        );
+        assert_eq!(fake.take_calls(), [loaded(&tracks[0], 3_000)]);
+        assert_eq!(worker.queue.index, Some(0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_load_that_fails_after_a_resume_waits_longer_before_the_next() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, store, _) = interrupted_at_three_seconds(&tracks).await;
+        run_scheduled_resume(&mut worker).await;
+        fake.take_calls();
+
+        play_out(&mut worker, &fake, unavailable(&fake, &tracks[0])).await;
+
+        assert_eq!(
+            run_scheduled_resume(&mut worker).await,
+            Duration::from_secs(2)
+        );
+        assert_eq!(fake.take_calls(), [loaded(&tracks[0], 3_000)]);
+        assert_eq!(saved_position(&store).await, 3_000);
+    }
+
+    /// Finding: a paused track that failed to load used to come back playing.
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_track_that_fails_to_load_waits_for_play() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, mut received) = worker_playing(&tracks).await;
+        play_out(&mut worker, &fake, decoded_up_to(&fake, &tracks[0], 3_000)).await;
+        command(&mut worker, BackendCommand::Pause).await;
+        fake.take_calls();
+
+        play_out(&mut worker, &fake, unavailable(&fake, &tracks[0])).await;
+
+        assert_eq!(worker.pending_resume(), None);
+        assert!(interrupted_at(&drain(&mut received)).is_empty());
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(fake.take_calls(), []);
+
+        command(&mut worker, BackendCommand::Resume).await;
+        assert_eq!(fake.take_calls(), [loaded(&tracks[0], 3_000)]);
+    }
+
+    /// librespot keeps retrying a stalled read and reports EndOfTrack again
+    /// each time it times out.
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_stop_does_not_spend_another_attempt() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, mut received) = interrupted_at_three_seconds(&tracks).await;
+        let first_due = worker.pending_resume();
+
+        play_out(&mut worker, &fake, end_of(&fake, &tracks[0])).await;
+
+        assert_eq!(worker.pending_resume(), first_due);
+        assert_eq!(interrupted_at(&drain(&mut received)), [3_000]);
+        assert_eq!(
+            run_scheduled_resume(&mut worker).await,
+            Duration::from_secs(1)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_from_before_the_resume_is_ignored() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, _) = interrupted_at_three_seconds(&tracks).await;
+        let stalled_request = fake.play_request_id();
+        tokio::time::sleep_until(worker.pending_resume().unwrap()).await;
+        worker.resume_interrupted_track();
+
+        // The stalled read times out again before librespot gets to the load.
+        worker
+            .handle_player_report(PlayerReport {
+                session: worker.connection.session,
+                play_request_id: stalled_request,
+                event: TrackEvent::Ended {
+                    spotify_uri: uri_of(&tracks[0]),
+                },
+            })
+            .await;
+        settle_reports(&mut worker).await;
+
+        assert_eq!(worker.pending_resume(), None);
+        assert_eq!(
+            worker.queue.state,
+            TrackState::Resumed {
+                attempts: 1,
+                from_ms: 3_000
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_after_the_listener_paused_does_not_start_the_music() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, _) = interrupted_at_three_seconds(&tracks).await;
+        command(&mut worker, BackendCommand::Pause).await;
+        fake.take_calls();
+
+        play_out(&mut worker, &fake, end_of(&fake, &tracks[0])).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        assert_eq!(worker.pending_resume(), None);
+        assert_eq!(fake.take_calls(), []);
+    }
+
+    /// Finding: once the resume had fired the interface still read paused,
+    /// and a reconnect restored that.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_after_a_resume_fired_keeps_playing() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, _) = interrupted_at_three_seconds(&tracks).await;
+        run_scheduled_resume(&mut worker).await;
+        fake.take_calls();
+        worker.connection.awaiting_restore = true;
+
+        worker.restore_playback(3_000, false).await.unwrap();
+
+        assert_eq!(fake.take_calls(), [loaded(&tracks[0], 3_000)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_resumes_an_interrupted_track_only_once() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, mut received) = interrupted_at_three_seconds(&tracks).await;
+        worker.connection.awaiting_restore = true;
+        assert_eq!(worker.pending_resume(), None);
+        drain(&mut received);
+
+        worker.restore_playback(3_000, false).await.unwrap();
+
+        assert_eq!(fake.take_calls(), [loaded(&tracks[0], 3_000)]);
+        assert_eq!(worker.pending_resume(), None);
+        assert!(
+            drain(&mut received)
+                .iter()
+                .any(|event| matches!(event, BackendEvent::PlaybackRestored { playing: true, .. }))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn seeking_an_interrupted_track_moves_where_it_resumes() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, _) = interrupted_at_three_seconds(&tracks).await;
+
+        command(&mut worker, BackendCommand::Seek(60_000)).await;
+
+        run_scheduled_resume(&mut worker).await;
+        assert_eq!(fake.take_calls(), [loaded(&tracks[0], 60_000)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_track_that_recovers_by_itself_is_playing_again() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, mut received) = interrupted_at_three_seconds(&tracks).await;
+        drain(&mut received);
+
+        play_out(&mut worker, &fake, decoded_up_to(&fake, &tracks[0], 3_250)).await;
+
+        assert_eq!(worker.queue.state, TrackState::Live);
+        assert_eq!(worker.pending_resume(), None);
+        assert!(drain(&mut received).iter().any(|event| matches!(
+            event,
+            BackendEvent::Playing { spotify_uri } if *spotify_uri == uri_of(&tracks[0])
+        )));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(fake.take_calls(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playing_on_after_a_resume_earns_fresh_attempts() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, _) = interrupted_at_three_seconds(&tracks).await;
+        run_scheduled_resume(&mut worker).await;
+        let before_recovery = worker.queue.state;
+
+        play_out(&mut worker, &fake, decoded_up_to(&fake, &tracks[0], 8_000)).await;
+        play_out(&mut worker, &fake, end_of(&fake, &tracks[0])).await;
+
+        assert!(matches!(before_recovery, TrackState::Resumed { .. }));
+        assert_eq!(
+            run_scheduled_resume(&mut worker).await,
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            fake.take_calls(),
+            [loaded(&tracks[0], 3_000), loaded(&tracks[0], 8_000)]
+        );
+    }
+
+    /// Fails the current track `times` times, resuming after each failure
+    /// that leaves an attempt.
+    async fn fail_repeatedly(worker: &mut Worker, fake: &FakePlayer, track: &Track, times: usize) {
+        for _ in 0..times {
+            play_out(worker, fake, unavailable(fake, track)).await;
+            if worker.pending_resume().is_some() {
+                run_scheduled_resume(worker).await;
+            }
+        }
+    }
+
+    /// Finding: skipping after the retries walked the whole queue through a
+    /// long outage, a track every few seconds.
+    #[tokio::test(start_paused = true)]
+    async fn a_track_that_played_is_held_where_it_stopped_once_retries_run_out() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, store, mut received) = worker_playing(&tracks).await;
+        play_out(&mut worker, &fake, decoded_up_to(&fake, &tracks[0], 42_000)).await;
+
+        fail_repeatedly(&mut worker, &fake, &tracks[0], 4).await;
+
+        assert_eq!(
+            fake.take_calls(),
+            [
+                loaded(&tracks[0], 42_000),
+                loaded(&tracks[0], 42_000),
+                loaded(&tracks[0], 42_000)
+            ]
+        );
+        assert_eq!(worker.pending_resume(), None);
+        assert_eq!(worker.queue.index, Some(0));
+        assert_eq!(saved_position(&store).await, 42_000);
+        assert_eq!(failure_of(&drain(&mut received)), Some(TRACK_STALLED));
+
+        command(&mut worker, BackendCommand::Resume).await;
+        assert_eq!(fake.take_calls(), [loaded(&tracks[0], 42_000)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_track_that_never_played_is_skipped_once_retries_run_out() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, mut received) = worker_playing(&tracks).await;
+
+        fail_repeatedly(&mut worker, &fake, &tracks[0], 4).await;
+
+        assert_eq!(fake.take_calls().last(), Some(&loaded(&tracks[1], 0)));
+        assert_eq!(worker.queue.index, Some(1));
+        assert_eq!(failure_of(&drain(&mut received)), Some(TRACK_UNPLAYABLE));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_decoded_length_decides_whether_a_track_finished() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, _) = worker_playing(&tracks).await;
+        worker
+            .handle_player_report(PlayerReport {
+                session: worker.connection.session,
+                play_request_id: fake.play_request_id(),
+                event: TrackEvent::Duration {
+                    spotify_uri: uri_of(&tracks[0]),
+                    duration_ms: 120_000,
+                },
+            })
+            .await;
+
+        play_out(
+            &mut worker,
+            &fake,
+            decoded_up_to(&fake, &tracks[0], 119_800),
+        )
+        .await;
+        play_out(&mut worker, &fake, end_of(&fake, &tracks[0])).await;
+
+        assert_eq!(fake.take_calls(), [loaded(&tracks[1], 0)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn previous_on_an_interrupted_first_track_restarts_it() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, store, _) = interrupted_at_three_seconds(&tracks).await;
+
+        command(&mut worker, BackendCommand::Previous).await;
+
+        assert_eq!(fake.take_calls(), [loaded(&tracks[0], 0)]);
+        assert_eq!(worker.queue.state, TrackState::Live);
+        assert_eq!(worker.pending_resume(), None);
+        assert_eq!(saved_position(&store).await, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skipping_ahead_cancels_a_scheduled_resume() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, _) = interrupted_at_three_seconds(&tracks).await;
+
+        command(&mut worker, BackendCommand::Next).await;
+
+        assert_eq!(worker.pending_resume(), None);
+        assert_eq!(fake.take_calls(), [loaded(&tracks[1], 0)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_worker_loop_resumes_an_interrupted_track_on_its_timer() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (worker, fake, _, _received) = interrupted_at_three_seconds(&tracks).await;
+        let (_commands, command_receiver) = tokio::sync::mpsc::channel(1);
+        let (_controls, control_receiver) = tokio::sync::mpsc::channel(1);
+        let (_volume, volume) = tokio::sync::watch::channel(0.5);
+        let (_shutdown, shutdown) = tokio::sync::watch::channel(false);
+        let serving = tokio::spawn(serve(
+            worker,
+            command_receiver,
+            control_receiver,
+            volume,
+            shutdown,
+        ));
+
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(fake.take_calls(), []);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fake.take_calls(), [loaded(&tracks[0], 3_000)]);
+        serving.abort();
     }
 
     #[tokio::test]
