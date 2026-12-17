@@ -18,6 +18,9 @@ use oauth2::{
 };
 use tokio::net::TcpListener;
 
+#[cfg(test)]
+use librespot::playback::player::PlayerEvent;
+
 use crate::{
     audio_output, credential_worker,
     oauth_callback::receive_callback,
@@ -150,9 +153,18 @@ struct PlaybackOAuthToken {
 
 #[derive(Clone)]
 pub struct Playback {
-    player: Arc<Player>,
-    mixer: Arc<dyn Mixer>,
-    session: Session,
+    engine: Engine,
+}
+
+#[derive(Clone)]
+enum Engine {
+    Librespot {
+        player: Arc<Player>,
+        mixer: Arc<dyn Mixer>,
+        session: Session,
+    },
+    #[cfg(test)]
+    Fake(Arc<FakePlayer>),
 }
 
 impl Playback {
@@ -249,54 +261,155 @@ impl Playback {
             audio_output::open(None, AudioFormat::F32)
         });
         Ok(Self {
-            player,
-            mixer,
-            session,
+            engine: Engine::Librespot {
+                player,
+                mixer,
+                session,
+            },
         })
     }
 
+    /// A player that records commands instead of playing, and emits the
+    /// events a test hands it.
+    #[cfg(test)]
+    pub(crate) fn fake() -> (Self, Arc<FakePlayer>) {
+        let fake = Arc::new(FakePlayer::default());
+        let playback = Self {
+            engine: Engine::Fake(fake.clone()),
+        };
+        (playback, fake)
+    }
+
     pub fn load(&self, spotify_uri: SpotifyUri, playing: bool, position_ms: u32) {
-        self.player.load(spotify_uri, playing, position_ms);
+        match &self.engine {
+            Engine::Librespot { player, .. } => player.load(spotify_uri, playing, position_ms),
+            #[cfg(test)]
+            Engine::Fake(fake) => fake.record(PlayerCall::Load {
+                spotify_uri: spotify_uri.to_string(),
+                playing,
+                position_ms,
+            }),
+        }
     }
 
     pub fn play(&self) {
-        self.player.play();
+        match &self.engine {
+            Engine::Librespot { player, .. } => player.play(),
+            #[cfg(test)]
+            Engine::Fake(fake) => fake.record(PlayerCall::Play),
+        }
     }
 
     pub fn pause(&self) {
-        self.player.pause();
+        match &self.engine {
+            Engine::Librespot { player, .. } => player.pause(),
+            #[cfg(test)]
+            Engine::Fake(fake) => fake.record(PlayerCall::Pause),
+        }
     }
 
     pub fn seek(&self, position_ms: u32) {
-        self.player.seek(position_ms);
+        match &self.engine {
+            Engine::Librespot { player, .. } => player.seek(position_ms),
+            #[cfg(test)]
+            Engine::Fake(fake) => fake.record(PlayerCall::Seek(position_ms)),
+        }
     }
 
     pub fn set_volume(&self, volume: f32) {
-        self.mixer
-            .set_volume((volume.clamp(0., 1.) * f32::from(VolumeCtrl::MAX_VOLUME)) as u16);
+        match &self.engine {
+            Engine::Librespot { mixer, .. } => {
+                mixer.set_volume((volume.clamp(0., 1.) * f32::from(VolumeCtrl::MAX_VOLUME)) as u16)
+            }
+            #[cfg(test)]
+            Engine::Fake(_) => {}
+        }
     }
 
     pub fn stop(&self) {
-        self.player.stop();
+        match &self.engine {
+            Engine::Librespot { player, .. } => player.stop(),
+            #[cfg(test)]
+            Engine::Fake(fake) => fake.record(PlayerCall::Stop),
+        }
     }
 
     pub fn events(&self) -> PlayerEventChannel {
-        self.player.get_player_event_channel()
+        match &self.engine {
+            Engine::Librespot { player, .. } => player.get_player_event_channel(),
+            #[cfg(test)]
+            Engine::Fake(fake) => fake.subscribe(),
+        }
     }
 
     pub fn is_connected(&self) -> bool {
-        !self.session.is_invalid()
+        match &self.engine {
+            Engine::Librespot { session, .. } => !session.is_invalid(),
+            #[cfg(test)]
+            Engine::Fake(_) => true,
+        }
     }
 
     pub async fn radio_track_uris(&self, seed_uri: &str) -> Result<Vec<String>> {
+        let session = match &self.engine {
+            Engine::Librespot { session, .. } => session,
+            #[cfg(test)]
+            Engine::Fake(_) => return Err(anyhow!("a fake player has no track radio")),
+        };
         let seed = SpotifyUri::from_uri(seed_uri).context("invalid radio seed track URI")?;
-        let response = self
-            .session
+        let response = session
             .spclient()
             .get_apollo_station("tracks", &seed.to_uri()?, Some(30), Vec::new(), true)
             .await
             .context("Spotify track radio endpoint failed")?;
         extract_track_uris(&response).context("Spotify track radio returned invalid JSON")
+    }
+}
+
+/// A command a [`Playback::fake`] received.
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PlayerCall {
+    Load {
+        spotify_uri: String,
+        playing: bool,
+        position_ms: u32,
+    },
+    Play,
+    Pause,
+    Seek(u32),
+    Stop,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct FakePlayer {
+    calls: std::sync::Mutex<Vec<PlayerCall>>,
+    subscribers: std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<PlayerEvent>>>,
+}
+
+#[cfg(test)]
+impl FakePlayer {
+    /// Delivers `event` to every observer, the way librespot reports it.
+    pub(crate) fn emit(&self, event: PlayerEvent) {
+        for subscriber in self.subscribers.lock().unwrap().iter() {
+            let _ = subscriber.send(event.clone());
+        }
+    }
+
+    /// The commands received since the last call.
+    pub(crate) fn take_calls(&self) -> Vec<PlayerCall> {
+        std::mem::take(&mut self.calls.lock().unwrap())
+    }
+
+    fn record(&self, call: PlayerCall) {
+        self.calls.lock().unwrap().push(call);
+    }
+
+    fn subscribe(&self) -> PlayerEventChannel {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.subscribers.lock().unwrap().push(sender);
+        receiver
     }
 }
 

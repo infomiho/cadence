@@ -452,7 +452,6 @@ impl Player {
                 if self.restore.is_none() && self.live_track_matches(&spotify_uri) {
                     self.set_playback(false, cx);
                     self.loading = false;
-                    self.backend.send(BackendCommand::Next);
                 }
             }
             BackendEvent::PositionChanged {
@@ -502,13 +501,9 @@ impl Player {
                 self.set_playback_sign_in(PlaybackSignIn::Required, cx);
             }
             BackendEvent::TrackFailed { spotify_uri, error } => {
-                // librespot parks on a track it cannot open rather than
-                // skipping it, so move on the way a finished track does and
-                // keep the queue the backend still holds.
                 if self.restore.is_none() && self.live_track_matches(&spotify_uri) {
                     self.set_playback(false, cx);
                     self.loading = false;
-                    self.backend.send(BackendCommand::Next);
                 }
                 cx.notify();
                 return Some(BackendEvent::TrackFailed { spotify_uri, error });

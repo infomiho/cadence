@@ -902,6 +902,12 @@ async fn run(
                 worker.finish_logout(logout);
                 continue;
             }
+            report = worker.reports.recv() => {
+                if let Some(report) = report {
+                    worker.handle_player_report(report).await;
+                }
+                continue;
+            }
         };
         if let Some(acknowledged) = worker.handle_command(command, &mut shutdown).await {
             return Some(acknowledged);
@@ -930,10 +936,13 @@ struct Worker {
     radio: Radio,
     autoplay: Autoplay,
     session: SessionTasks,
+    report_sender: UnboundedSender<PlayerReport>,
+    reports: UnboundedReceiver<PlayerReport>,
 }
 
 impl Worker {
     fn new(startup: Startup, events: UnboundedSender<BackendEvent>) -> Self {
+        let (report_sender, reports) = tokio::sync::mpsc::unbounded_channel();
         Self {
             events,
             store: startup.store,
@@ -949,6 +958,8 @@ impl Worker {
             radio: Radio::default(),
             autoplay: Autoplay::default(),
             session: SessionTasks::default(),
+            report_sender,
+            reports,
         }
     }
 
@@ -1118,12 +1129,41 @@ impl Worker {
             }
         };
         if let Err(error) = result {
-            match error.downcast_ref::<PlaybackSignInRequired>() {
-                Some(PlaybackSignInRequired) => self.prompt_for_playback_sign_in(),
-                None => send_error(&self.events, error),
-            }
+            self.report_error(error);
         }
         None
+    }
+
+    fn report_error(&self, error: anyhow::Error) {
+        match error.downcast_ref::<PlaybackSignInRequired>() {
+            Some(PlaybackSignInRequired) => self.prompt_for_playback_sign_in(),
+            None => send_error(&self.events, error),
+        }
+    }
+
+    /// Advances the queue once the player stopped the track it is playing.
+    async fn handle_player_report(&mut self, report: PlayerReport) {
+        if !self.is_about_current_track(&report) {
+            return;
+        }
+        match report.event {
+            // librespot parks on a track it cannot open rather than
+            // skipping it, so move on the way a finished track does and
+            // keep the queue the backend still holds.
+            TrackEvent::Ended | TrackEvent::Unavailable => {
+                if let Err(error) = self.next_track().await {
+                    self.report_error(error);
+                }
+            }
+        }
+    }
+
+    /// Reports from an earlier session, or seen before a reconnect has put
+    /// the listener's position back, say nothing about the queue.
+    fn is_about_current_track(&self, report: &PlayerReport) -> bool {
+        report.session == self.connection.session
+            && !self.connection.awaiting_restore
+            && self.queue.current_spotify_uri() == Some(report.spotify_uri.as_str())
     }
 
     async fn reset_spotify_configuration(&mut self, generation: u64) -> Result<()> {
@@ -1359,6 +1399,7 @@ impl Worker {
     }
 
     async fn restore_playback(&mut self, position_ms: u32, playing: bool) -> Result<()> {
+        self.connection.awaiting_restore = false;
         let result = restore_context_track(
             &self.connection.player,
             &self.queue.tracks,
@@ -1516,6 +1557,7 @@ impl Worker {
     /// rewound position, a live (not ended) queue, a persisted snapshot,
     /// and an armed autoplay prefetch when the track is the queue's last.
     async fn commit_loaded_queue(&mut self, index: usize) {
+        self.connection.awaiting_restore = false;
         self.queue.index = Some(index);
         self.queue.position_ms = 0;
         self.queue.ended = false;
@@ -1548,12 +1590,7 @@ impl Worker {
         spotify_uri: String,
         position_ms: u32,
     ) -> Result<()> {
-        let current_uri = self
-            .queue
-            .index
-            .and_then(|index| self.queue.tracks.get(index))
-            .and_then(|track| track.spotify_uri.as_deref());
-        if current_uri != Some(spotify_uri.as_str()) {
+        if self.queue.current_spotify_uri() != Some(spotify_uri.as_str()) {
             return Ok(());
         }
         self.queue.position_ms = position_ms;
@@ -1579,7 +1616,8 @@ impl Worker {
         match connected {
             Some(Ok(Ok(player))) => {
                 log::info!("playback: connected");
-                self.connection.adopt(player, &self.events);
+                self.connection
+                    .adopt(player, &self.events, &self.report_sender);
                 self.playback_credentials_invalidated = false;
                 if let Err(error) = self.store.set_playback_credentials_invalidated(false).await {
                     send_error(&self.events, error);
@@ -1621,7 +1659,10 @@ impl Worker {
     }
 
     async fn finish_reconnect(&mut self, reconnected: Finished<Result<Playback>>) {
-        if self.connection.finish_reconnect(reconnected, &self.events) {
+        if self
+            .connection
+            .finish_reconnect(reconnected, &self.events, &self.report_sender)
+        {
             // A held play stays held for the session the sign-in brings.
             self.require_playback_sign_in().await;
             return;
@@ -1803,6 +1844,7 @@ impl Worker {
         self.connection.disconnect();
         abort_task(&mut self.connection.reconnect);
         self.connection.reconnect_pending = false;
+        self.connection.awaiting_restore = false;
         self.queue.tracks.clear();
         self.queue.index = None;
         // A fresh session must not inherit the ended special-casing.
@@ -1989,6 +2031,12 @@ impl PlayQueue {
             },
             None => Self::default(),
         }
+    }
+
+    fn current_spotify_uri(&self) -> Option<&str> {
+        self.index
+            .and_then(|index| self.tracks.get(index))
+            .and_then(|track| track.spotify_uri.as_deref())
     }
 }
 
@@ -2254,6 +2302,11 @@ struct PlaybackConnection {
     pending_play: Option<(Vec<Track>, usize)>,
     /// The page the connect in flight waits on the listener to approve.
     authorization_url: Option<String>,
+    /// Counts adopted sessions, so reports from an earlier one are told apart.
+    session: u64,
+    /// The session dropped and the listener's position has not been put back
+    /// yet. Track stops seen meanwhile belong to the reconnect, not the queue.
+    awaiting_restore: bool,
 }
 
 /// What a request to sign in to playback should do.
@@ -2320,8 +2373,14 @@ impl PlaybackConnection {
         let _ = events.send(BackendEvent::PlaybackSettled);
     }
 
-    fn adopt(&mut self, player: Playback, events: &UnboundedSender<BackendEvent>) {
-        self.observer = Some(observe_playback(&player, events));
+    fn adopt(
+        &mut self,
+        player: Playback,
+        events: &UnboundedSender<BackendEvent>,
+        reports: &UnboundedSender<PlayerReport>,
+    ) {
+        self.session += 1;
+        self.observer = Some(observe_playback(&player, events, reports, self.session));
         self.player = Some(player);
     }
 
@@ -2361,6 +2420,7 @@ impl PlaybackConnection {
         if self.reconnect.is_none() {
             log::info!("playback: connection lost, reconnecting");
             self.disconnect();
+            self.awaiting_restore = true;
             let _ = events.send(BackendEvent::PlaybackReconnecting);
             self.reconnect = Some(tokio::spawn(async {
                 tokio::time::timeout(Duration::from_secs(15), Playback::reconnect())
@@ -2376,6 +2436,7 @@ impl PlaybackConnection {
         &mut self,
         reconnected: Finished<Result<Playback>>,
         events: &UnboundedSender<BackendEvent>,
+        reports: &UnboundedSender<PlayerReport>,
     ) -> bool {
         self.reconnect = None;
         match reconnected {
@@ -2387,7 +2448,7 @@ impl PlaybackConnection {
             }
             Some(Ok(Ok(player))) => {
                 log::info!("playback: reconnected");
-                self.adopt(player, events);
+                self.adopt(player, events, reports);
                 self.reconnect_pending = false;
                 let _ = events.send(BackendEvent::PlaybackReconnected);
             }
@@ -2655,12 +2716,35 @@ async fn logout_account(store: BlockingStore, spotify: Spotify) -> Result<()> {
     }
 }
 
+/// A track event the observer hands the worker, tagged with the session that
+/// produced it so a report still queued from a dropped session reads as stale.
+struct PlayerReport {
+    session: u64,
+    spotify_uri: String,
+    event: TrackEvent,
+}
+
+enum TrackEvent {
+    Ended,
+    Unavailable,
+}
+
 fn observe_playback(
     player: &Playback,
     events: &UnboundedSender<BackendEvent>,
+    reports: &UnboundedSender<PlayerReport>,
+    session: u64,
 ) -> tokio::task::JoinHandle<()> {
     let mut player_events = player.events();
     let event_sender = events.clone();
+    let report_sender = reports.clone();
+    let report = move |spotify_uri: String, event: TrackEvent| {
+        let _ = report_sender.send(PlayerReport {
+            session,
+            spotify_uri,
+            event,
+        });
+    };
     tokio::spawn(async move {
         while let Some(event) = player_events.recv().await {
             let event = match event {
@@ -2693,13 +2777,23 @@ fn observe_playback(
                         spotify_uri: track_id.to_string(),
                     })
                 }
-                PlayerEvent::EndOfTrack { track_id, .. } => Some(BackendEvent::EndOfTrack {
-                    spotify_uri: track_id.to_string(),
-                }),
-                PlayerEvent::Unavailable { track_id, .. } => Some(BackendEvent::TrackFailed {
-                    spotify_uri: track_id.to_string(),
-                    error: "Spotify cannot play this track".to_owned(),
-                }),
+                PlayerEvent::EndOfTrack { track_id, .. } => {
+                    let spotify_uri = track_id.to_string();
+                    let _ = event_sender.send(BackendEvent::EndOfTrack {
+                        spotify_uri: spotify_uri.clone(),
+                    });
+                    report(spotify_uri, TrackEvent::Ended);
+                    None
+                }
+                PlayerEvent::Unavailable { track_id, .. } => {
+                    let spotify_uri = track_id.to_string();
+                    let _ = event_sender.send(BackendEvent::TrackFailed {
+                        spotify_uri: spotify_uri.clone(),
+                        error: "Spotify cannot play this track".to_owned(),
+                    });
+                    report(spotify_uri, TrackEvent::Unavailable);
+                    None
+                }
                 PlayerEvent::PositionChanged {
                     track_id,
                     position_ms,
@@ -2853,12 +2947,14 @@ async fn send_local_state(store: &BlockingStore, events: &UnboundedSender<Backen
 mod tests {
     use super::{
         Arc, AtomicU64, BackendCommand, BackendEvent, BlockingStore, PlaybackConnection,
-        PlaybackSignInRequired, PlaybackSignInStep, SharedFingerprint, Spotify, Startup, Worker,
-        build_radio_context, favorite_needs_catalog_refresh, playback_sign_in_step, send_command,
-        spawn_library_load,
+        PlaybackSignInRequired, PlaybackSignInStep, PlayerReport, SharedFingerprint, Spotify,
+        Startup, TrackEvent, Worker, build_radio_context, favorite_needs_catalog_refresh,
+        playback_sign_in_step, send_command, spawn_library_load,
     };
     use crate::model::{AlbumRef, ArtistRef, Provider, Track};
+    use crate::playback::{FakePlayer, Playback, PlayerCall};
     use crate::storage::Store;
+    use librespot::{core::SpotifyUri, playback::player::PlayerEvent};
 
     fn favorite() -> Track {
         Track {
@@ -3229,6 +3325,129 @@ mod tests {
         let seed = favorite();
 
         assert!(build_radio_context(seed.clone(), vec![seed]).is_err());
+    }
+
+    fn queue_track(number: u32) -> Track {
+        Track {
+            source_id: format!("track-{number}"),
+            spotify_uri: Some(format!("spotify:track:{number:0>22}")),
+            title: format!("Track {number}").into(),
+            duration_ms: 178_835,
+            ..favorite()
+        }
+    }
+
+    fn uri_of(track: &Track) -> String {
+        track.spotify_uri.clone().unwrap()
+    }
+
+    fn track_id(track: &Track) -> SpotifyUri {
+        SpotifyUri::from_uri(&uri_of(track)).unwrap()
+    }
+
+    fn loaded(track: &Track, position_ms: u32) -> PlayerCall {
+        PlayerCall::Load {
+            spotify_uri: uri_of(track),
+            playing: true,
+            position_ms,
+        }
+    }
+
+    /// A connected worker whose fake player has just started the first of `tracks`.
+    async fn worker_playing(
+        tracks: &[Track],
+    ) -> (
+        Worker,
+        Arc<FakePlayer>,
+        BlockingStore,
+        tokio::sync::mpsc::UnboundedReceiver<BackendEvent>,
+    ) {
+        let (mut worker, store, received) = signed_out_worker().await;
+        let (player, fake) = Playback::fake();
+        worker
+            .connection
+            .adopt(player, &worker.events, &worker.report_sender);
+        worker.play_context(tracks.to_vec(), 0).await.unwrap();
+        fake.take_calls();
+        (worker, fake, store, received)
+    }
+
+    /// Hands the worker the next report its observer produced.
+    async fn deliver_report(worker: &mut Worker) {
+        let report = worker.reports.recv().await.unwrap();
+        worker.handle_player_report(report).await;
+    }
+
+    fn end_of(track: &Track) -> PlayerEvent {
+        PlayerEvent::EndOfTrack {
+            play_request_id: 1,
+            track_id: track_id(track),
+        }
+    }
+
+    fn unavailable(track: &Track) -> PlayerEvent {
+        PlayerEvent::Unavailable {
+            play_request_id: 1,
+            track_id: track_id(track),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_track_advances_the_queue_in_the_backend() {
+        let tracks = [queue_track(1), queue_track(2), queue_track(3)];
+        let (mut worker, fake, _, _) = worker_playing(&tracks).await;
+
+        fake.emit(end_of(&tracks[0]));
+        deliver_report(&mut worker).await;
+        assert_eq!(fake.take_calls(), [loaded(&tracks[1], 0)]);
+        assert_eq!(worker.queue.index, Some(1));
+
+        fake.emit(unavailable(&tracks[1]));
+        deliver_report(&mut worker).await;
+        assert_eq!(fake.take_calls(), [loaded(&tracks[2], 0)]);
+        assert_eq!(worker.queue.index, Some(2));
+    }
+
+    #[tokio::test]
+    async fn a_stop_of_another_track_does_not_advance_the_queue() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, _) = worker_playing(&tracks).await;
+
+        fake.emit(end_of(&queue_track(9)));
+        deliver_report(&mut worker).await;
+
+        assert_eq!(fake.take_calls(), []);
+        assert_eq!(worker.queue.index, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_stop_from_an_earlier_session_does_not_advance_the_queue() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, _) = worker_playing(&tracks).await;
+
+        worker
+            .handle_player_report(PlayerReport {
+                session: worker.connection.session - 1,
+                spotify_uri: uri_of(&tracks[0]),
+                event: TrackEvent::Ended,
+            })
+            .await;
+
+        assert_eq!(fake.take_calls(), []);
+        assert_eq!(worker.queue.index, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_a_reconnect_restore_is_pending_does_not_advance_the_queue() {
+        let tracks = [queue_track(1), queue_track(2)];
+        let (mut worker, fake, _, _) = worker_playing(&tracks).await;
+        worker.connection.awaiting_restore = true;
+
+        fake.emit(unavailable(&tracks[0]));
+        deliver_report(&mut worker).await;
+
+        assert_eq!(fake.take_calls(), []);
+        assert_eq!(worker.queue.index, Some(0));
     }
 
     #[tokio::test]

@@ -677,7 +677,7 @@ fn player_bar_credits_without_references_stay_plain() {
 }
 
 #[test]
-fn unavailable_live_track_keeps_the_queue_and_skips_ahead() {
+fn unavailable_live_track_keeps_the_queue_for_the_backend_to_advance() {
     let mut fixture = Fixture::new(false);
     fixture.player_event(BackendEvent::Playing {
         spotify_uri: "spotify:track:track-0".into(),
@@ -694,33 +694,6 @@ fn unavailable_live_track_keeps_the_queue_and_skips_ahead() {
             Some("track-0")
         );
         assert!(!player.playing());
-    });
-    assert_eq!(fixture.queued_source_ids(), ["track-1", "track-2"]);
-    assert!(matches!(
-        fixture.backend.commands.try_recv(),
-        Ok(BackendCommand::Next)
-    ));
-    fixture.no_commands();
-}
-
-#[test]
-fn stale_track_failure_does_not_skip_ahead() {
-    let mut fixture = Fixture::new(false);
-    fixture.player_event(BackendEvent::TrackFailed {
-        spotify_uri: "spotify:track:track-9".into(),
-        error: "Spotify cannot play this track".into(),
-    });
-    assert_eq!(fixture.queued_source_ids(), ["track-1", "track-2"]);
-    fixture.no_commands();
-}
-
-#[test]
-fn track_failure_during_reconnect_does_not_skip_ahead() {
-    let mut fixture = Fixture::new(false);
-    fixture.player_event(BackendEvent::PlaybackReconnecting);
-    fixture.player_event(BackendEvent::TrackFailed {
-        spotify_uri: "spotify:track:track-0".into(),
-        error: "Spotify cannot play this track".into(),
     });
     assert_eq!(fixture.queued_source_ids(), ["track-1", "track-2"]);
     fixture.no_commands();
@@ -755,10 +728,6 @@ fn a_track_that_fails_to_play_is_not_recorded() {
         spotify_uri: "spotify:track:track-3".into(),
         error: "Spotify cannot play this track".into(),
     });
-    assert!(matches!(
-        fixture.backend.commands.try_recv(),
-        Ok(BackendCommand::Next)
-    ));
     fixture.no_commands();
 }
 
