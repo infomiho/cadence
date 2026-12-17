@@ -31,6 +31,10 @@ const RESAMPLER_CHUNK_FRAMES: usize = 256;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const RECOVERY_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How often an output that stopped working is tried again.
+const OUTAGE_RETRY_INTERVAL: Duration = Duration::from_secs(4);
+/// How long each of those tries may hold up the player thread.
+const OUTAGE_RETRY_TIMEOUT: Duration = Duration::from_secs(1);
 const OUTPUT_FORMATS: [SampleFormat; 6] = [
     SampleFormat::F32,
     SampleFormat::I16,
@@ -80,8 +84,11 @@ fn recover_failed_write(
     }
 }
 
-fn retry_recovery(mut attempt: impl FnMut(Instant) -> (SinkResult<()>, bool)) -> SinkResult<()> {
-    let deadline = Instant::now() + RECOVERY_TIMEOUT;
+fn retry_recovery(
+    timeout: Duration,
+    mut attempt: impl FnMut(Instant) -> (SinkResult<()>, bool),
+) -> SinkResult<()> {
+    let deadline = Instant::now() + timeout;
     loop {
         let (result, retryable) = attempt(deadline);
         match result {
@@ -336,7 +343,129 @@ impl OutputConverter {
 }
 
 pub(crate) fn open(device: Option<String>, format: AudioFormat) -> Box<dyn Sink> {
-    Box::new(CpalSink::open(device, format))
+    Box::new(ResilientSink::new(CpalSink::open(device, format)))
+}
+
+/// The device side of the sink, without the outage handling around it.
+trait AudioOutput {
+    fn start_within(&mut self, timeout: Duration) -> SinkResult<()>;
+    fn stop(&mut self) -> SinkResult<()>;
+    fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()>;
+}
+
+/// Keeps librespot playing while the output device is missing or stalled.
+///
+/// librespot treats a failed `start` as fatal: it pauses, finds itself in a
+/// state it does not expect and exits the process. A failed `write` pauses
+/// playback. So an output that will not work becomes an outage instead:
+/// samples are consumed at the pace they would play and dropped, and the
+/// device is tried again every so often until it takes over.
+struct ResilientSink<O> {
+    output: O,
+    outage: Option<Outage>,
+}
+
+struct Outage {
+    retry_at: Instant,
+    /// When the samples consumed so far would have finished playing.
+    played_until: Instant,
+}
+
+impl Outage {
+    fn begin(now: Instant) -> Self {
+        Self {
+            retry_at: now + OUTAGE_RETRY_INTERVAL,
+            played_until: now,
+        }
+    }
+
+    /// Accounts for `duration` of dropped audio and returns how long to wait
+    /// so consumption keeps the pace of a real device and its buffer.
+    fn consume(&mut self, duration: Duration, now: Instant) -> Duration {
+        self.played_until = self.played_until.max(now) + duration;
+        self.played_until
+            .saturating_duration_since(now + QUEUE_TARGET)
+    }
+}
+
+fn packet_duration(packet: &AudioPacket) -> Duration {
+    let samples = packet.samples().map_or(0, <[f64]>::len);
+    let frames = samples / usize::from(NUM_CHANNELS);
+    Duration::from_secs_f64(frames as f64 / f64::from(SAMPLE_RATE))
+}
+
+impl<O: AudioOutput> ResilientSink<O> {
+    fn new(output: O) -> Self {
+        Self {
+            output,
+            outage: None,
+        }
+    }
+
+    /// Turns an output failure into an outage, so librespot never sees it.
+    fn absorb(&mut self, result: SinkResult<()>) {
+        let Err(error) = result else {
+            if self.outage.take().is_some() {
+                log::info!("audio output recovered");
+            }
+            return;
+        };
+        let now = Instant::now();
+        match &mut self.outage {
+            Some(outage) => outage.retry_at = now + OUTAGE_RETRY_INTERVAL,
+            None => {
+                log::warn!("audio output unavailable, playing on silently: {error}");
+                self.outage = Some(Outage::begin(now));
+            }
+        }
+    }
+
+    fn retry_output_if_due(&mut self) {
+        let retry_due = self
+            .outage
+            .as_ref()
+            .is_some_and(|outage| Instant::now() >= outage.retry_at);
+        if retry_due {
+            let started = self.output.start_within(OUTAGE_RETRY_TIMEOUT);
+            self.absorb(started);
+        }
+    }
+
+    fn drop_audio(&mut self, duration: Duration) {
+        if let Some(outage) = &mut self.outage {
+            thread::sleep(outage.consume(duration, Instant::now()));
+        }
+    }
+}
+
+impl<O: AudioOutput> Sink for ResilientSink<O> {
+    fn start(&mut self) -> SinkResult<()> {
+        if self.outage.is_some() {
+            self.retry_output_if_due();
+            return Ok(());
+        }
+        let started = self.output.start_within(RECOVERY_TIMEOUT);
+        self.absorb(started);
+        Ok(())
+    }
+
+    fn stop(&mut self) -> SinkResult<()> {
+        if let Err(error) = self.output.stop() {
+            log::warn!("could not stop audio output: {error}");
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
+        self.retry_output_if_due();
+        let duration = packet_duration(&packet);
+        if self.outage.is_none() {
+            let written = self.output.write(packet, converter);
+            self.absorb(written);
+        }
+        self.drop_audio(duration);
+        Ok(())
+    }
 }
 
 enum CpalSink {
@@ -419,8 +548,8 @@ impl CpalSink {
         }
     }
 
-    fn recover_output(&mut self) -> SinkResult<()> {
-        retry_recovery(|deadline| {
+    fn recover_output(&mut self, timeout: Duration) -> SinkResult<()> {
+        retry_recovery(timeout, |deadline| {
             let result = self.start_before(deadline);
             (result, self.recovery_retryable())
         })
@@ -428,7 +557,7 @@ impl CpalSink {
 
     fn recover_stream_failure(&mut self) -> SinkResult<()> {
         log::warn!("audio output stream failed; reopening the default output");
-        self.recover_output()
+        self.recover_output(RECOVERY_TIMEOUT)
     }
 
     fn start_before(&mut self, deadline: Instant) -> SinkResult<()> {
@@ -599,9 +728,9 @@ where
         })
 }
 
-impl Sink for CpalSink {
-    fn start(&mut self) -> SinkResult<()> {
-        self.recover_output()
+impl AudioOutput for CpalSink {
+    fn start_within(&mut self, timeout: Duration) -> SinkResult<()> {
+        self.recover_output(timeout)
     }
 
     fn stop(&mut self) -> SinkResult<()> {
@@ -641,20 +770,170 @@ mod tests {
     use cpal::{
         SampleFormat, SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange,
     };
-    use librespot::playback::{audio_backend::SinkError, config::AudioFormat};
-
-    use super::{
-        AudioOpenError, OutputConverter, map_output_channels, open, playback_buffer,
-        queue_capacity, recover_failed_write, retry_recovery, select_output_config,
-        wait_until_cleared,
+    use librespot::playback::{
+        audio_backend::{Sink as _, SinkError, SinkResult},
+        config::AudioFormat,
+        convert::Converter,
+        decoder::AudioPacket,
     };
 
+    use super::{
+        AudioOpenError, AudioOutput, CpalSink, OUTAGE_RETRY_INTERVAL, OUTAGE_RETRY_TIMEOUT, Outage,
+        OutputConverter, QUEUE_TARGET, RECOVERY_TIMEOUT, ResilientSink, map_output_channels, open,
+        playback_buffer, queue_capacity, recover_failed_write, retry_recovery,
+        select_output_config, wait_until_cleared,
+    };
+
+    /// An output device that works or does not, as the test says.
+    #[derive(Default)]
+    struct FakeOutput {
+        available: bool,
+        start_timeouts: Vec<Duration>,
+        written_packets: usize,
+    }
+
+    impl AudioOutput for FakeOutput {
+        fn start_within(&mut self, timeout: Duration) -> SinkResult<()> {
+            self.start_timeouts.push(timeout);
+            if self.available {
+                Ok(())
+            } else {
+                Err(SinkError::StateChange(
+                    "audio output did not start consuming samples".to_owned(),
+                ))
+            }
+        }
+
+        fn stop(&mut self) -> SinkResult<()> {
+            Err(SinkError::StateChange("could not pause".to_owned()))
+        }
+
+        fn write(&mut self, _: AudioPacket, _: &mut Converter) -> SinkResult<()> {
+            if !self.available {
+                return Err(SinkError::OnWrite(
+                    "audio output stopped consuming samples".to_owned(),
+                ));
+            }
+            self.written_packets += 1;
+            Ok(())
+        }
+    }
+
+    fn sink(available: bool) -> ResilientSink<FakeOutput> {
+        ResilientSink::new(FakeOutput {
+            available,
+            ..FakeOutput::default()
+        })
+    }
+
+    fn write_a_packet(sink: &mut ResilientSink<FakeOutput>) -> SinkResult<()> {
+        sink.write(
+            AudioPacket::Samples(vec![0.0; 64]),
+            &mut Converter::new(None),
+        )
+    }
+
+    fn make_retry_due(sink: &mut ResilientSink<FakeOutput>) {
+        sink.outage.as_mut().unwrap().retry_at = Instant::now();
+    }
+
+    /// librespot exits the process when `start` fails, so a device that never
+    /// starts must read as started.
     #[test]
-    fn unsupported_audio_formats_return_sink_errors() {
+    fn a_device_that_will_not_start_still_reports_started() {
+        let mut sink = sink(false);
+
+        assert!(sink.start().is_ok());
+        assert!(sink.outage.is_some());
+        assert!(sink.stop().is_ok());
+    }
+
+    #[test]
+    fn audio_is_dropped_without_errors_while_the_device_is_out() {
+        let mut sink = sink(false);
+        sink.start().unwrap();
+
+        assert!(write_a_packet(&mut sink).is_ok());
+        assert_eq!(sink.output.written_packets, 0);
+        assert_eq!(sink.output.start_timeouts, [RECOVERY_TIMEOUT]);
+    }
+
+    #[test]
+    fn a_device_that_stops_mid_track_turns_into_silence_instead_of_a_pause() {
+        let mut sink = sink(true);
+        sink.start().unwrap();
+        write_a_packet(&mut sink).unwrap();
+
+        sink.output.available = false;
+
+        assert!(write_a_packet(&mut sink).is_ok());
+        assert!(sink.outage.is_some());
+        assert_eq!(sink.output.written_packets, 1);
+    }
+
+    #[test]
+    fn output_picks_up_again_once_the_device_recovers() {
+        let mut sink = sink(false);
+        sink.start().unwrap();
+        write_a_packet(&mut sink).unwrap();
+
+        sink.output.available = true;
+        write_a_packet(&mut sink).unwrap();
+        assert_eq!(sink.output.written_packets, 0, "retried before it was due");
+
+        make_retry_due(&mut sink);
+        write_a_packet(&mut sink).unwrap();
+
+        assert!(sink.outage.is_none());
+        assert_eq!(sink.output.written_packets, 1);
+        assert_eq!(
+            sink.output.start_timeouts,
+            [RECOVERY_TIMEOUT, OUTAGE_RETRY_TIMEOUT]
+        );
+    }
+
+    #[test]
+    fn a_retry_that_fails_waits_another_interval() {
+        let mut sink = sink(false);
+        sink.start().unwrap();
+        make_retry_due(&mut sink);
+        let before = Instant::now();
+
+        sink.start().unwrap();
+
+        let outage = sink.outage.as_ref().unwrap();
+        assert!(outage.retry_at >= before + OUTAGE_RETRY_INTERVAL);
+        assert_eq!(sink.output.start_timeouts.len(), 2);
+    }
+
+    #[test]
+    fn dropped_audio_is_consumed_at_playback_speed() {
+        let now = Instant::now();
+        let mut outage = Outage::begin(now);
+
+        assert_eq!(outage.consume(QUEUE_TARGET / 2, now), Duration::ZERO);
+        assert_eq!(
+            outage.consume(Duration::from_secs(1), now),
+            Duration::from_secs(1) + QUEUE_TARGET / 2 - QUEUE_TARGET
+        );
+        let after_a_pause = now + Duration::from_secs(10);
+        assert_eq!(
+            outage.consume(Duration::from_secs(1), after_a_pause),
+            Duration::from_secs(1) - QUEUE_TARGET
+        );
+    }
+
+    #[test]
+    fn unsupported_audio_formats_are_refused_without_failing_the_sink() {
         for format in [AudioFormat::F64, AudioFormat::S16, AudioFormat::S32] {
+            let mut output = CpalSink::open(None, format);
             let mut sink = open(None, format);
 
-            assert!(matches!(sink.start(), Err(SinkError::InvalidParams(_))));
+            assert!(matches!(
+                output.start_within(RECOVERY_TIMEOUT),
+                Err(SinkError::InvalidParams(_))
+            ));
+            assert!(sink.start().is_ok());
         }
     }
 
@@ -796,7 +1075,7 @@ mod tests {
     fn transient_device_handoffs_are_retried() {
         let mut attempts = 0;
 
-        let result = retry_recovery(|_| {
+        let result = retry_recovery(RECOVERY_TIMEOUT, |_| {
             attempts += 1;
             if attempts == 1 {
                 (
