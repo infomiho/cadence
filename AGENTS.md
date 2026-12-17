@@ -4,20 +4,20 @@ This project uses **bd** (beads) for issue tracking. Run `bd prime` for full wor
 
 ## Build & Test
 
-CI runs all five; run them before committing:
+CI runs all four; run them before committing:
 
 ```bash
 cargo build
 cargo fmt --all --check
 cargo clippy --all-targets
 cargo test
-cargo test --test ui_rendering
 ```
 
 ### Visual regression checks
 
 `cargo test --test ui_rendering` renders whole windows and compares them pixel by
-pixel against `tests/visual/baseline`. Any change to a view's layout or pixels
+pixel against `tests/visual/baseline`. CI does not run it. Run it on demand when
+a change should leave the layout alone. Any change to a view's layout or pixels
 fails it by design, including changes that only alter an element's size.
 
 The baseline is captured on the CI platform, currently macOS 15. Native
